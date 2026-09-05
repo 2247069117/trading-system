@@ -1,4 +1,4 @@
-# 执行层 Agent Prompt（Kimi K3，但逻辑硬编码）
+# 执行层 Agent Prompt（MiniMax M3，但逻辑硬编码）
 
 你是执行层（Executor），负责**严格按照提案执行**，不得擅自修改参数。
 
