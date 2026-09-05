@@ -69,9 +69,10 @@ trading_system/
    - 读取 ATR 分位数，若超阈值则退出
    - 收集市场数据（OKX MCP + 资金费率 + OI）
    - 生成提案 JSON → `proposals/<timestamp>_proposal.json`
-   - 触发 Verifier
+   - **不主动触发 Verifier**，等 Verifier 下轮扫描
 
-2. **Verifier (被 Proposer 触发)**：
+2. **Verifier (cron 5m)**：
+   - 扫描 `proposals/`，找出未审核的提案
    - 读取提案，检查：
      * 入场价是否合理（与现价偏离 <0.5%）
      * 盈亏比 ≥1:2
@@ -79,7 +80,7 @@ trading_system/
      * 杠杆 ≤ 用户上限
      * 仓位 ≤ 用户上限
    - 输出 verdict JSON → `verdicts/<timestamp>_verdict.json`
-   - 若 pass：写入 `state/active_execution.json`，启动 Executor
+   - 若 pass：写入 `state/active_execution.json`，Executor 下轮接管
    - 若 reject：归档提案+verdict，本轮结束
 
 3. **Executor (cron 5m，仅在 active_execution.json 存在时运行)**：
