@@ -4,6 +4,7 @@ __pycache__/
 .DS_Store
 state/active_execution.json
 state/emergency_trigger.json
+state/tmp/
 proposals/*.json
 verdicts/*.json
 executions/*.json
