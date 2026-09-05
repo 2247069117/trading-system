@@ -27,12 +27,18 @@ def register(store, strategy_id, version, prompt_hash, feature_version, policy_h
     value = {"schema_version": 2, "strategy_id": strategy_id, "version": version,
              "prompt_hash": prompt_hash, "feature_version": feature_version,
              "policy_hash": policy_hash, "registered_at": utcnow()}
-    if existing and existing != value:
-        raise ValueError("strategy version is immutable")
-    if not existing:
-        store.put("strategy", key, value, immutable=True)
-        store.put("strategy_status", key, {"status": status, "updated_at": utcnow()}, immutable=True)
-        store.event("strategy_registered", {**value, "status": status})
+    if existing:
+        # registered_at 是注册时间戳，每次调用都重新生成；不可变比较必须排除它，
+        # 否则同一策略的第二次 register 必因时间戳漂移被判为"内容不同"而抛异常。
+        immutable_mismatch = any(existing.get(field) != value[field]
+                                 for field in ("schema_version", "strategy_id", "version",
+                                               "prompt_hash", "feature_version", "policy_hash"))
+        if immutable_mismatch:
+            raise ValueError("strategy version is immutable")
+        return {**existing, "status": current_status(store, key)}
+    store.put("strategy", key, value, immutable=True)
+    store.put("strategy_status", key, {"status": status, "updated_at": utcnow()}, immutable=True)
+    store.event("strategy_registered", {**value, "status": status})
     return {**value, "status": current_status(store, key)}
 
 
