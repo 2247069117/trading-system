@@ -16,7 +16,7 @@ Each tick first checks for orphan positions, pending orders or algo orders. A cl
 
 No model may place, cancel or modify an order. Emergency closes are deterministic reduce-only closes; model dual-sign approval is not used for a protective action. `scripts/emergency_detector.py` is a compatibility wrapper that delegates to `supervisor tick`; it does not require an `okx` CLI.
 
-Run `python scripts/analytics.py` periodically to produce a read-only performance report. It may emit learning candidates after at least 20 trades in a group, but every candidate is advisory and includes `policy_change_required: true`; no Agent or report can change live policy.
+Run `python scripts/analytics.py` periodically to produce a read-only performance report. It reports expectancy, profit factor, MFE/MAE and exit reasons, and may emit candidates after at least 20 trades in a group. Every candidate is advisory and includes `policy_change_required: true`; no Agent or report can change live policy.
 
 ## Contracts and tests
 

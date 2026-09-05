@@ -92,6 +92,8 @@ class RuntimeInvariantTests(unittest.TestCase):
         self.assertEqual(report["trades"], 1)
         self.assertTrue(report["policy_change_required"])
         self.assertEqual(report["learning_candidates"], [])
+        self.assertEqual(report["groups"][0]["sample_status"], "insufficient")
+        self.assertIn("disclaimer", report)
         store.close()
 
     def test_missing_heartbeat_halts_unattended_runtime(self):

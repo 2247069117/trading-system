@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read-only trade performance summary; never changes production policy."""
 import argparse
+import math
 from collections import defaultdict
 from pathlib import Path
 
@@ -16,19 +17,34 @@ def summarize(store):
     for (symbol, direction, strategy_hash), items in sorted(groups.items()):
         pnls = [float(item.get("net_pnl") or 0) for item in items]
         wins = [value for value in pnls if value > 0]
+        losses = [abs(value) for value in pnls if value < 0]
+        net_pnl = sum(pnls)
+        profit_factor = sum(wins) / sum(losses) if losses else (math.inf if wins else 0.0)
         rows.append({"symbol": symbol, "direction": direction, "strategy_hash": strategy_hash,
                      "trades": len(items), "wins": len(wins), "win_rate": len(wins)/len(items),
-                     "net_pnl": sum(pnls), "avg_net_pnl": sum(pnls)/len(items),
+                     "net_pnl": net_pnl, "avg_net_pnl": net_pnl/len(items),
+                     "profit_factor": None if math.isinf(profit_factor) else profit_factor,
+                     "sample_status": "insufficient" if len(items) < 10 else "monitoring",
                      "avg_mfe_pct": sum(float(item.get("mfe_pct") or 0) for item in items)/len(items),
                      "avg_mae_pct": sum(float(item.get("mae_pct") or 0) for item in items)/len(items),
                      "exit_reasons": {reason: sum(1 for item in items if item.get("exit_reason") == reason)
                                       for reason in sorted({item.get("exit_reason") for item in items})}})
-    candidates = [{"type": "review_underperformer", "symbol": row["symbol"], "direction": row["direction"],
-                   "strategy_hash": row["strategy_hash"], "basis": row}
-                  for row in rows if row["trades"] >= 20 and row["net_pnl"] < 0]
+    candidates = []
+    for row in rows:
+        if row["trades"] >= 20 and row["net_pnl"] < 0:
+            row["sample_status"] = "review_candidate"
+            candidates.append({"type": "review_underperformer", "action": "observe_and_backtest",
+                               "symbol": row["symbol"], "direction": row["direction"],
+                               "strategy_hash": row["strategy_hash"], "basis": row})
+        elif row["trades"] >= 20 and row["net_pnl"] > 0:
+            row["sample_status"] = "candidate_only"
+            candidates.append({"type": "review_outperformer", "action": "shadow_validate",
+                               "symbol": row["symbol"], "direction": row["direction"],
+                               "strategy_hash": row["strategy_hash"], "basis": row})
     return {"schema_version": 2, "generated_at": utcnow(), "trades": len(results), "groups": rows,
             "learning_candidates": candidates,
-            "policy_change_required": True}
+            "policy_change_required": True,
+            "disclaimer": "Advisory report only; no live policy, prompt, risk limit or symbol allow-list is changed."}
 
 
 if __name__ == "__main__":
@@ -39,6 +55,6 @@ if __name__ == "__main__":
     try:
         value = summarize(store)
         save_json(Path(args.output), value)
-        print(value)
+        print(__import__("common").canonical(value))
     finally:
         store.close()
