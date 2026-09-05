@@ -1,0 +1,14 @@
+node_modules/
+__pycache__/
+*.pyc
+.DS_Store
+state/active_execution.json
+state/emergency_trigger.json
+proposals/*.json
+verdicts/*.json
+executions/*.json
+archive/*.json
+!proposals/.gitkeep
+!verdicts/.gitkeep
+!executions/.gitkeep
+!archive/.gitkeep

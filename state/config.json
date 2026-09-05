@@ -1,0 +1,64 @@
+{
+  "version": "1.0.0",
+  "created_at": "2026-09-05T01:50:00Z",
+
+  "atr_threshold": {
+    "period": 14,
+    "bar": "1H",
+    "lookback_days": 30,
+    "percentile": 95,
+    "comment": "1H ATR(14) 超过近30天95分位数时跳过提案"
+  },
+
+  "time_stop": {
+    "reduce_at_hours": 24,
+    "close_at_hours": 48,
+    "reduce_pct": 0.5,
+    "comment": "24h未达TP1减仓50%, 48h未达TP1全平"
+  },
+
+  "profit_threshold": {
+    "min_net_pct": 0.01,
+    "comment": "净利润(扣除资金费率+手续费)必须>1%,否则视为失败"
+  },
+
+  "verifier_checks": {
+    "max_entry_deviation_pct": 0.005,
+    "min_risk_reward": 2.0,
+    "max_leverage": 10,
+    "max_position_pct": 0.5,
+    "comment": "入场偏离<0.5%, R:R≥1:2, 杠杆≤10x, 仓位≤50%"
+  },
+
+  "emergency_exit": {
+    "trigger_pct": 0.03,
+    "window_seconds": 60,
+    "require_dual_sign": true,
+    "comment": "1分钟内价格异动>3%触发,需Proposer+Verifier双签"
+  },
+
+  "proposer": {
+    "model": "minimax-m3",
+    "provider": "Api.a6api.com",
+    "schedule": "*/30 * * * *",
+    "rejection_pattern_threshold": 3,
+    "rejection_lookback": 20
+  },
+
+  "verifier": {
+    "model": "kimi-k3",
+    "provider": "custom",
+    "timeout_seconds": 90,
+    "comment": "超时即拒绝,宁可错过不可追高"
+  },
+
+  "executor": {
+    "schedule": "*/5 * * * *",
+    "comment": "仅在active_execution.json存在时运行"
+  },
+
+  "emergency_exit_cron": {
+    "schedule": "* * * * *",
+    "comment": "每分钟检查1分钟K线异动"
+  }
+}
