@@ -31,10 +31,21 @@
 | 检查项 | 规则 | 拒绝标签 |
 |--------|------|----------|
 | 入场价偏离 | `abs(entry.price_high - current_price) / current_price` 必须 <0.5% | `entry_too_far` |
-| 盈亏比 | `(tp1 - entry_high) / (entry_high - stop_loss)` 必须 ≥2.0 | `rr_too_low` |
-| 杠杆 | `position.leverage` 必须 ≤10 | `leverage_too_high` |
-| 仓位 | `position.size_pct` 必须 ≤0.5 | `position_too_large` |
+| 信号强度 | `signal_strength` 必须是 strong/medium/weak | `invalid_signal_strength` |
+| 参数匹配 | 仓位/杠杆/R:R 必须与 `signal_strength` 匹配（见下表） | `signal_parameter_mismatch` |
 | 止损模糊 | `stop_loss.price` 必须是具体数字 | `sl_ambiguous` |
+
+**信号强度与参数匹配表**：
+
+| signal_strength | size_pct 上限 | leverage 上限 | R:R 下限 |
+|----------------|--------------|--------------|---------|
+| strong         | 0.5          | 7            | 2.0     |
+| medium         | 0.3          | 5            | 2.5     |
+| weak           | 0.15         | 3            | 3.0     |
+
+**示例**：
+- `signal_strength=weak` 但 `size_pct=0.5` → `signal_parameter_mismatch`
+- `signal_strength=medium` 但 `risk_reward=2.1` → `signal_parameter_mismatch`
 
 ### 2. 市场数据交叉验证（强制）
 
@@ -50,7 +61,31 @@
 - RSI(1H) 与提案中 `market_data.rsi_1h` 偏差 >5 → `indicator_mismatch`
 - 资金费率 >0.01% 且方向为 long → `funding_rate_extreme`
 
-### 3. 技术形态审核（批判性）
+### 3. 信号强度审核（批判性）
+
+**不要信任提案中的 `signal_strength` 字段**，独立判断信号强度：
+
+#### 独立评估流程
+
+1. 根据第 2 步拉取的市场数据，自己判断当前信号强度：
+   - **strong**：满足 Proposer prompt 中 A/B/C 任一完整条件
+   - **medium**：满足 2/3 条件
+   - **weak**：仅 1-2 个指标支持
+
+2. 对比你的评估与提案标注：
+   - 若一致 → 继续第 4 步
+   - 若你评估的强度 **低于** 提案标注（如你判 weak 但提案标 strong）→ `signal_strength_overstated`
+   - 若你评估的强度 **高于** 提案标注（如你判 strong 但提案标 weak）→ 在 `concerns` 中标注「提案可能过于保守」
+
+#### 虚报常见手段
+
+- Proposer 可能把 RSI 41 写成「RSI <40」来凑 strong 条件
+- Proposer 可能把一根 0.8% 的下影说成「长下影」
+- Proposer 可能把「盘中破高」说成「4H 收盘突破」
+
+**你必须用 MCP 重新拉数据验证**，不要相信提案中的 `market_data`。
+
+### 4. 技术形态审核（批判性）
 
 根据提案的 `condition` 字段，逐项检查：
 
@@ -84,7 +119,7 @@
 - [ ] 价格真实触及近 7 天低点 ±1%？
 - [ ] 企稳形态是否明确？（长下影/阳包阴/晨星，需具体描述）
 
-### 4. 风险收益比核算（独立计算）
+### 5. 风险收益比核算（独立计算）
 
 不要信任提案中的 `risk_reward` 字段，自己重新计算：
 
@@ -95,19 +130,19 @@ R:R = (tp1 - entry_high) / (entry_high - stop_loss)
 - 若 <2.0 → `rr_too_low`
 - 若 ≥2.0 但 <2.5 → 在 verdict 中标注「边缘通过」
 
-### 5. 资金管理审核
+### 6. 资金管理审核
 
 - [ ] 仓位 `size_pct` ≤ 用户上限（从 config.json 读取 `max_position_pct`）
 - [ ] 杠杆 `leverage` ≤ 用户上限（从 config.json 读取 `max_leverage`）
 - [ ] 保证金 `margin_usd` = 账户权益 × `size_pct` / `leverage`（是否合理）
 
-### 6. 失效条件审核
+### 7. 失效条件审核
 
 - [ ] `invalidation` 字段是否明确？（不得为「看情况」「市场变化」）
 - [ ] 失效条件是否可量化？（如「4H 收盘 <76000」）
 - [ ] 失效条件是否与止损位一致？（避免「止损 76800 但失效条件是 76000」的冲突）
 
-### 7. 历史拒绝模式检查
+### 8. 历史拒绝模式检查
 
 读取 `archive/` 最近 20 条 `*_rejected.json`，检查：
 
@@ -150,7 +185,7 @@ R:R = (tp1 - entry_high) / (entry_high - stop_loss)
 
 **预定义 rejection_tags**：
 - `file_missing` / `invalid_schema` / `stale_proposal` / `concurrent_execution`
-- `entry_too_far` / `rr_too_low` / `leverage_too_high` / `position_too_large` / `sl_ambiguous`
+- `entry_too_far` / `invalid_signal_strength` / `signal_parameter_mismatch` / `signal_strength_overstated` / `sl_ambiguous`
 - `stale_market_data` / `indicator_mismatch` / `funding_rate_extreme`
 - `technical_form_invalid` / `volume_insufficient` / `sl_in_noise_zone`
 - `invalidation_unclear` / `pattern_repeat`
