@@ -7,12 +7,12 @@ The default is `demo`. Live trading additionally requires `TRADING_ENABLE_LIVE=Y
 ## Flow
 
 1. `python scripts/supervisor.py scan` seals symbol-specific market snapshots after filtering the allow-list by quote volume and spread.
-2. Hermes proposer reads a snapshot and writes one v2 proposal JSON into `proposals/`.
-3. The verifier calls `review <proposal_id>`, independently fetches data, then writes a v2 verdict. A pass is accepted only with the original SHA-256 hash and review ID.
+2. Hermes proposer reads a snapshot and writes one v2 proposal JSON into `proposals/`; `supervisor ingest` imports it into SQLite exactly once.
+3. `scripts/verifier_monitor.py` reads SQLite and wakes Hermes for pending IDs. The verifier calls `review <proposal_id>`, independently fetches data, then writes a v2 verdict. A pass is accepted only with the original SHA-256 hash and review ID.
 4. `python scripts/supervisor.py verdict verdict.json` promotes a valid pass to `approved`; `tick` atomically claims the single execution slot and starts the deterministic executor.
 5. `python scripts/supervisor.py run` continuously reconciles OKX by client order ID, maintains reduce-only stops, handles partial fills/time stops, and records append-only events in `state/runtime.sqlite3`.
 
-No model may place, cancel or modify an order. Emergency closes are deterministic reduce-only closes; model dual-sign approval is not used for a protective action.
+No model may place, cancel or modify an order. Emergency closes are deterministic reduce-only closes; model dual-sign approval is not used for a protective action. `scripts/emergency_detector.py` is a compatibility wrapper that delegates to `supervisor tick`; it does not require an `okx` CLI.
 
 ## Contracts and tests
 
