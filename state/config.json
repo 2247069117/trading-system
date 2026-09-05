@@ -5,6 +5,7 @@
   "scan_top_n": 4,
   "min_quote_volume_24h": 20000000,
   "max_spread_pct": 0.001,
+  "max_entry_deviation_pct": 0.005,
   "max_risk_pct": 0.005,
   "max_margin_pct": 0.30,
   "max_notional_pct": 0.60,

@@ -48,12 +48,13 @@ def evaluate(proposal, current_price=None, config=None, snapshot=None, now=None)
     sl, entry, tp1, tp2 = [proposal[k] for k in ("stop_loss", "entry_price", "tp1", "tp2")]
     if not (sl < entry < tp1 <= tp2 if long else sl > entry > tp1 >= tp2):
         errors.append("price_order_invalid")
-    if current_price is not None and (not math.isfinite(current_price) or current_price <= 0 or abs(entry-current_price)/current_price >= .005):
+    if current_price is not None and (not math.isfinite(current_price) or current_price <= 0 or abs(entry-current_price)/current_price >= config.get("max_entry_deviation_pct", .005)):
         errors.append("entry_too_far")
     if proposal["signal_strength"] == "weak" and not config["allow_weak_signals"]:
         errors.append("weak_signals_disabled")
     cost = 2*config["taker_fee_pct"] + config["funding_reserve_pct"]
-    rr = calculate_rr(proposal, current_price, cost)
+    # Current price is only a freshness check; R:R uses the immutable proposal entry.
+    rr = calculate_rr(proposal, None, cost)
     if rr < {"strong": 2, "medium": 2.5, "weak": 3}[proposal["signal_strength"]]:
         errors.append("rr_too_low")
     if snapshot is not None:

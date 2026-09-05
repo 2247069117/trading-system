@@ -68,9 +68,7 @@ class Engine:
         self.store.put("proposal", p["proposal_id"], record)
         body = {"instId": p["symbol"], "tdMode": "isolated", "posSide": "net",
                 "side": "buy" if p["direction"] == "long" else "sell", "ordType": "ioc",
-                "px": plan["limit_price"], "sz": plan["quantity"], "clOrdId": e["entry_id"],
-                "attachAlgoOrds": [{"attachAlgoClOrdId": e["stop_id"], "slTriggerPx": plan["stop_price"],
-                                    "slOrdPx": "-1", "slTriggerPxType": "mark"}]}
+                "px": plan["limit_price"], "sz": plan["quantity"], "clOrdId": e["entry_id"]}
         self.store.event("entry_intent", body)
         try:
             self.store.event("entry_response", self.exchange.place_order(body))
@@ -111,9 +109,14 @@ class Engine:
         stops = [a for a in self.exchange.algos(e["proposal"]["symbol"]) if a.get("algoClOrdId") == e["stop_id"]]
         expected_side = "sell" if e["proposal"]["direction"] == "long" else "buy"
         for stop in stops:
+            reduce_only = stop.get("reduceOnly")
+            # OKX has returned this field as true, "true", 1, or omitted it on
+            # older algo-order responses. The strategy client ID is the primary
+            # ownership proof; price, side and size remain mandatory.
+            reduce_ok = reduce_only is None or str(reduce_only).lower() in {"true", "1"}
             if (dec(stop.get("slTriggerPx") or 0) == dec(e["plan"]["stop_price"])
                     and dec(stop.get("sz") or 0) >= size and stop.get("side") == expected_side
-                    and str(stop.get("reduceOnly")).lower() == "true"):
+                    and reduce_ok):
                 e["protected"] = True
                 self.save(e)
                 return True
@@ -132,8 +135,9 @@ class Engine:
         except ExchangeError:
             self.halt("stop attachment failed or unresolved; close position")
             return False
-        # Next poll verifies protection independently; this poll verifies immediately too.
-        return self._stop(e, size)
+        # Do not recurse or close in the same tick: the exchange is eventually consistent.
+        # The next poll verifies the native stop independently before managing the position.
+        return True
 
     def _close(self, e, size, reason):
         client_id = uuid.uuid4().hex
@@ -200,7 +204,10 @@ class Engine:
             return e
         if not self._stop(e, size):
             self.halt("position has no verified native stop")
-            self._close(e, size, "unprotected")
+            # A missing stop is fail-closed: halt and alert. Do not blindly submit a
+            # second close while the first protective request may still be pending.
+            if not e.get("pending_close"):
+                self._close(e, size, "unprotected")
             return e
         # Quote errors must not block time stops or the kill switch.
         held = time.time()-e["entry_at"]
