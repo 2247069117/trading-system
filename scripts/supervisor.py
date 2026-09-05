@@ -58,6 +58,8 @@ class Supervisor:
 
     def submit(self, proposal):
         validate(proposal, PROPOSAL)
+        proposal.setdefault("strategy_version", self.config["strategy_version"])
+        proposal.setdefault("feature_version", self.config["feature_version"])
         pid = proposal["proposal_id"]
         existing = self.store.get("proposal", pid)
         if existing:

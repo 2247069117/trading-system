@@ -18,6 +18,8 @@ No model may place, cancel or modify an order. Emergency closes are deterministi
 
 Run `python scripts/analytics.py` periodically to produce a read-only performance report. It reports expectancy, profit factor, MFE/MAE and exit reasons, and may emit candidates after at least 20 trades in a group. Every candidate is advisory and includes `policy_change_required: true`; no Agent or report can change live policy.
 
+Run `python scripts/replay.py --strategy-version challenger-1` to replay sealed snapshots offline. Replay writes only `shadow_result` records and never calls private OKX APIs or changes live execution state. Compare its report with the current `trade_result` groups before proposing a policy change.
+
 ## Contracts and tests
 
 - `scripts/schema.py`: JSON Schema v2 and direction-aware R:R.

@@ -12,6 +12,7 @@ from risk_gate import evaluate
 from executor import Engine
 from analytics import summarize
 from watchdog import run_once
+from replay import replay
 
 
 class RuntimeInvariantTests(unittest.TestCase):
@@ -103,6 +104,25 @@ class RuntimeInvariantTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         store = Store(self.root)
         self.assertIsNotNone(store.get("runtime", "halt"))
+        store.close()
+
+    def test_replay_is_offline_and_idempotent(self):
+        store = Store(self.root)
+        base_features = {"atr": 2.0, "atr_p95": 10.0, "rsi_1h": 45.0, "rsi_4h": 60.0,
+                         "macd_dif": 1.0, "macd_dea": 1.0, "high_24h": 101.0,
+                         "low_24h": 90.0, "high_7d": 99.0, "low_7d": 90.0,
+                         "closed_4h": 100.0, "closed_1h": 100.0, "volume_4h_ratio": 2.0,
+                         "lower_wick_ratio": 2.0, "upper_wick_ratio": 1.0}
+        for index, price in enumerate((100.0, 110.0, 110.0)):
+            store.put("snapshot", f"s{index}", {"snapshot_id": f"{index:032x}", "created_at": f"2026-09-05T00:0{index}:00+00:00",
+                                                  "symbol": "BTC-USDT-SWAP", "price": price, "funding": 0.0,
+                                                  "features": dict(base_features)}, immutable=True)
+        first = replay(store, "challenger-test", "market-2", horizon=1)
+        second = replay(store, "challenger-test", "market-2", horizon=1)
+        self.assertGreater(len(first), 0)
+        self.assertEqual(len(first), len(second))
+        self.assertEqual(len(store.all("shadow_result")), len(first))
+        self.assertTrue(any(item["exit_reason"] == "tp1" for item in first))
         store.close()
 
 
