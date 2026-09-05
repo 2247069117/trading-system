@@ -71,8 +71,11 @@ trading_system/
    - 生成提案 JSON → `proposals/<timestamp>_proposal.json`
    - **不主动触发 Verifier**，等 Verifier 下轮扫描
 
-2. **Verifier (cron 5m)**：
-   - 扫描 `proposals/`，找出未审核的提案
+2. **Verifier (cron 5m + monitor)**：
+   - **monitor 脚本**：`scripts/verifier_monitor.py` 每 5 分钟扫描 `proposals/` 目录
+   - 若无未审核提案：输出空，agent 不被唤醒（0 token）
+   - 若发现新提案：输出提案 ID 列表，monitor 检测到变化，唤醒 agent
+   - agent 被唤醒后：
    - 读取提案，检查：
      * 入场价是否合理（与现价偏离 <0.5%）
      * 盈亏比 ≥1:2
