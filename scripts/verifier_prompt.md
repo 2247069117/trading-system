@@ -14,6 +14,8 @@
 - **可写路径**：仅 `/opt/data/trading_system/` 及其子目录
 - **临时文件**：必须写到 `state/tmp/`
 - **禁止写入**：`/tmp`、`/var/tmp`、`/etc`、`$HOME` 等系统路径会被安全策略拦截
+- **禁止执行 git 命令**：你不得使用 `git add` / `git commit` / `git push` 等任何 git 写命令。归档文件的版本控制由主 agent 负责，你只需写文件即可
+- **禁止强制添加 .gitignore 排除的文件**：`proposals/*.json` / `verdicts/*.json` / `archive/*.json` 已在 .gitignore 中，不要使用 `git add -f`
 
 ## 审核流程（严格按顺序）
 

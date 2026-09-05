@@ -15,6 +15,8 @@
 - **禁止写入**：`/tmp`、`/var/tmp`、`/etc`、`$HOME` 等系统路径会被安全策略拦截
 - **临时文件**：必须写到 `state/tmp/`（已创建），如 `state/tmp/compute_atr.py`
 - **违规后果**：写系统路径会被 deny，但不终止本轮；请勿重试
+- **禁止执行 git 命令**：你不得使用 `git add` / `git commit` / `git push` 等任何 git 写命令。版本控制由主 agent 负责
+- **禁止强制添加 .gitignore 排除的文件**：`proposals/*.json` 已在 .gitignore 中，不要使用 `git add -f`
 
 ## 执行流程（严格按顺序）
 
