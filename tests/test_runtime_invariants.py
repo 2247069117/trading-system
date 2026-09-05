@@ -13,6 +13,7 @@ from executor import Engine
 from analytics import summarize
 from watchdog import run_once
 from replay import replay
+from strategy_registry import register, score, promote
 
 
 class RuntimeInvariantTests(unittest.TestCase):
@@ -123,6 +124,24 @@ class RuntimeInvariantTests(unittest.TestCase):
         self.assertEqual(len(first), len(second))
         self.assertEqual(len(store.all("shadow_result")), len(first))
         self.assertTrue(any(item["exit_reason"] == "tp1" for item in first))
+        store.close()
+
+    def test_challenger_score_requires_sample_and_gate(self):
+        store = Store(self.root)
+        prompt_hash = "a" * 64
+        policy_hash = "b" * 64
+        register(store, "baseline", "challenger-1", prompt_hash, "market-2", policy_hash, "shadow")
+        for index in range(3):
+            store.put("shadow_result", f"r{index}", {"shadow_id": f"{index:032x}", "strategy_id": "baseline",
+                                                    "strategy_version": "challenger-1", "strategy_hash": "c" * 64,
+                                                    "symbol": "BTC-USDT-SWAP", "direction": "long", "net_pnl": 1.0})
+        report = score(store, strategy_id="baseline", version="challenger-1", min_samples=3)
+        self.assertTrue(report["eligible"])
+        with self.assertRaises(ValueError):
+            promote(store, "baseline", "challenger-1", "active", report, "operator")
+        promoted = promote(store, "baseline", "challenger-1", "canary", report, "operator")
+        self.assertEqual(promoted["status"], "canary")
+        self.assertEqual(promote(store, "baseline", "challenger-1", "active", report, "operator")["status"], "active")
         store.close()
 
 

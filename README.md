@@ -20,6 +20,10 @@ Run `python scripts/analytics.py` periodically to produce a read-only performanc
 
 Run `python scripts/replay.py --strategy-version challenger-1` to replay sealed snapshots offline. Replay writes only `shadow_result` records and never calls private OKX APIs or changes live execution state. Compare its report with the current `trade_result` groups before proposing a policy change.
 
+Register and inspect versions with `python scripts/strategy_registry.py list` and score a challenger with `python scripts/strategy_registry.py score --strategy-id baseline --version challenger-1`. Promotion is a separate operator action (`shadow -> canary -> active`), requires the deterministic score gate, and never happens from an Agent report.
+
+For a new version, first register its immutable hashes with `strategy_registry.py register`, run `replay.py`, score it, then promote to canary. Only after canary validation may an operator promote it to active; retire the old active version first. These commands update SQLite status and append an audit event.
+
 ## Contracts and tests
 
 - `scripts/schema.py`: JSON Schema v2 and direction-aware R:R.

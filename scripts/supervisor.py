@@ -13,12 +13,17 @@ from okx import OKX
 from risk_gate import evaluate, instrument_valid
 from schema import PROPOSAL, VERDICT, validate
 from alert import emit
+from strategy_registry import register
 
 
 class Supervisor:
     def __init__(self, store, exchange, config):
         self.store, self.exchange, self.config = store, exchange, config
         self.engine = Engine(store, exchange, config)
+        # Ensure every live proposal has a registered immutable baseline identity.
+        register(store, config["strategy_id"], config["strategy_version"],
+                 digest(Path(__file__).with_name("proposer_prompt.md").read_text(encoding="utf-8")),
+                 config["feature_version"], digest(config), "active")
 
     def seal_snapshot(self, symbol):
         if symbol not in self.config["symbols"]:

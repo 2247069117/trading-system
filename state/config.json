@@ -1,5 +1,6 @@
 {
   "version": 2,
+  "strategy_id": "baseline",
   "strategy_version": "baseline-2",
   "feature_version": "market-2",
   "mode": "demo",
@@ -25,5 +26,8 @@
   "close_at_hours": 48,
   "emergency_move_pct": 0.03,
   "cooldown_seconds": 1800,
-  "allow_weak_signals": false
+  "allow_weak_signals": false,
+  "challenger_min_samples": 50,
+  "challenger_min_profit_factor": 1.2,
+  "challenger_max_drawdown_ratio": 0.50
 }

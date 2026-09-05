@@ -16,7 +16,7 @@ def _strategy_hash(strategy_version, feature_version):
     return hashlib.sha256((strategy_version + ":" + feature_version).encode()).hexdigest()
 
 
-def _candidate(snapshot, direction, condition, strategy_version, feature_version):
+def _candidate(snapshot, direction, condition, strategy_id, strategy_version, feature_version):
     evidence = signal(snapshot, direction, condition)
     if evidence["strength"] in ("none", "weak"):
         return None
@@ -31,7 +31,7 @@ def _candidate(snapshot, direction, condition, strategy_version, feature_version
     return {"symbol": snapshot["symbol"], "direction": direction, "condition": condition,
             "signal_strength": evidence["strength"], "entry": entry, "stop": stop,
             "tp1": tp1, "tp2": tp2, "created_at": snapshot["created_at"],
-            "snapshot_id": snapshot["snapshot_id"], "strategy_version": strategy_version,
+            "snapshot_id": snapshot["snapshot_id"], "strategy_id": strategy_id, "strategy_version": strategy_version,
             "feature_version": feature_version, "strategy_hash": _strategy_hash(strategy_version, feature_version)}
 
 
@@ -56,7 +56,7 @@ def _simulate(candidate, future, fee_fraction=0.0012):
             "horizon_points": len(future)}
 
 
-def replay(store, strategy_version="challenger-1", feature_version="market-2", horizon=16):
+def replay(store, strategy_id="baseline", strategy_version="challenger-1", feature_version="market-2", horizon=16):
     snapshots = sorted(store.all("snapshot"), key=lambda item: timestamp(item["created_at"]))
     by_symbol = defaultdict(list)
     for item in snapshots:
@@ -69,7 +69,7 @@ def replay(store, strategy_version="challenger-1", feature_version="market-2", h
                 continue
             for direction in ("long", "short"):
                 for condition in "ABC":
-                    candidate = _candidate(current, direction, condition, strategy_version, feature_version)
+                    candidate = _candidate(current, direction, condition, strategy_id, strategy_version, feature_version)
                     if not candidate:
                         continue
                     result = _simulate(candidate, future)
@@ -85,6 +85,7 @@ def replay(store, strategy_version="challenger-1", feature_version="market-2", h
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--strategy-id", default="baseline")
     parser.add_argument("--strategy-version", default="challenger-1")
     parser.add_argument("--feature-version", default="market-2")
     parser.add_argument("--horizon", type=int, default=16)
@@ -94,8 +95,8 @@ if __name__ == "__main__":
         raise SystemExit("horizon must be between 1 and 168")
     store = Store(ROOT)
     try:
-        results = replay(store, args.strategy_version, args.feature_version, args.horizon)
-        report = {"schema_version": 2, "generated_at": utcnow(), "strategy_version": args.strategy_version,
+        results = replay(store, args.strategy_id, args.strategy_version, args.feature_version, args.horizon)
+        report = {"schema_version": 2, "generated_at": utcnow(), "strategy_id": args.strategy_id, "strategy_version": args.strategy_version,
                   "feature_version": args.feature_version, "shadow_trades": len(results),
                   "policy_change_required": True,
                   "disclaimer": "Offline replay only; no orders, live state or policy are changed."}
