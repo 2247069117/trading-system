@@ -10,6 +10,8 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
 from common import Store, digest
 from risk_gate import evaluate
 from executor import Engine
+from analytics import summarize
+from watchdog import run_once
 
 
 class RuntimeInvariantTests(unittest.TestCase):
@@ -81,6 +83,24 @@ class RuntimeInvariantTests(unittest.TestCase):
         self.assertAlmostEqual(result["gross_pnl"], 20.0)
         self.assertAlmostEqual(result["net_pnl"], 19.75)
         self.assertEqual(result["settlement_status"], "complete")
+        store.close()
+
+    def test_analytics_is_advisory_only(self):
+        store = Store(self.root)
+        store.put("trade_result", "r1", {"symbol": "BTC-USDT-SWAP", "direction": "long", "strategy_hash": "h", "net_pnl": 2, "mfe_pct": .03, "mae_pct": -.01, "exit_reason": "tp2"})
+        report = summarize(store)
+        self.assertEqual(report["trades"], 1)
+        self.assertTrue(report["policy_change_required"])
+        self.assertEqual(report["learning_candidates"], [])
+        store.close()
+
+    def test_missing_heartbeat_halts_unattended_runtime(self):
+        config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())
+        (self.root / "state" / "config.json").write_text(json.dumps(config))
+        result = run_once(self.root)
+        self.assertFalse(result["ok"])
+        store = Store(self.root)
+        self.assertIsNotNone(store.get("runtime", "halt"))
         store.close()
 
 

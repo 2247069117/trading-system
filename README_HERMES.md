@@ -7,6 +7,8 @@ This repository is a risk-controlled workflow, not a standalone exchange client.
 3. Run the verifier monitor every 15 seconds and review each pending proposal. The verifier writes an immutable pass or reject verdict.
 4. Invoke `supervisor.py proposal.json verdict.json --current-price PRICE`. It validates the schema, hash, TTL, symbol allow-list and risk gate, then atomically creates `state/active_execution.json`.
 5. The executor reconciles the claimed execution with OKX using client order IDs and reduce-only protection orders. Quantity must use OKX instrument metadata.
-6. Run `emergency_detector.py` every few seconds. A trigger is an operational alert; the close must be performed by an exchange-native kill switch or deterministic executor path, without model dual-sign approval.
+6. Run `python scripts/watchdog.py --run` as a separate process. It checks `health.json`, SQLite integrity/state, and orphan exchange state. Configure `TRADING_ALERT_WEBHOOK_URL` for an external JSON alert sink. A failed heartbeat or reconciliation writes a persistent halt and must be cleared by an operator.
+7. Run `emergency_detector.py` as a compatibility cron if needed. It delegates to `supervisor tick`; protective closes are deterministic and do not require model dual-sign approval.
+8. Run `python scripts/analytics.py` on a separate schedule. Its learning candidates are read-only recommendations and require backtest plus operator approval before any policy change.
 
 Set `mode` to `live` only after paper-trading evidence, and set `TRADING_ENABLE_LIVE=YES` in the Hermes process environment. Keep API keys outside the repository.

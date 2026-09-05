@@ -10,11 +10,13 @@ The default is `demo`. Live trading additionally requires `TRADING_ENABLE_LIVE=Y
 2. Hermes proposer reads a snapshot and writes one v2 proposal JSON into `proposals/`; `supervisor ingest` imports it into SQLite exactly once.
 3. `scripts/verifier_monitor.py` reads SQLite and wakes Hermes for pending IDs. The verifier calls `review <proposal_id>`, independently fetches data, then writes a v2 verdict. A pass is accepted only with the original SHA-256 hash and review ID.
 4. `python scripts/supervisor.py verdict verdict.json` promotes a valid pass to `approved`; `tick` atomically claims the single execution slot and starts the deterministic executor.
-5. `python scripts/supervisor.py run` continuously reconciles OKX by client order ID, maintains reduce-only stops, handles partial fills/time stops, and records append-only events in `state/runtime.sqlite3`.
+5. `python scripts/supervisor.py run` continuously reconciles OKX by client order ID, maintains reduce-only stops, handles partial fills/time stops, and records append-only events in `state/runtime.sqlite3`. Run `python scripts/watchdog.py --run` as a separate Hermes process; it checks heartbeat age, SQLite-backed execution state and exchange orphan state, then alerts and halts on failure.
 
 Each tick first checks for orphan positions, pending orders or algo orders. A closed execution is settled from OKX fills and funding bills; the ledger records gross/net PnL, fees, funding, MFE, MAE, exit reason and strategy hash. If fills are temporarily unavailable, settlement remains pending and is retried on a later tick without reopening the position.
 
 No model may place, cancel or modify an order. Emergency closes are deterministic reduce-only closes; model dual-sign approval is not used for a protective action. `scripts/emergency_detector.py` is a compatibility wrapper that delegates to `supervisor tick`; it does not require an `okx` CLI.
+
+Run `python scripts/analytics.py` periodically to produce a read-only performance report. It may emit learning candidates after at least 20 trades in a group, but every candidate is advisory and includes `policy_change_required: true`; no Agent or report can change live policy.
 
 ## Contracts and tests
 

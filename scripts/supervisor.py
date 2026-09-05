@@ -12,6 +12,7 @@ from market import quote, signal, snapshot
 from okx import OKX
 from risk_gate import evaluate, instrument_valid
 from schema import PROPOSAL, VERDICT, validate
+from alert import emit
 
 
 class Supervisor:
@@ -216,7 +217,10 @@ def main():
                         result = {"pending": supervisor.pending()}
                     elif command in ("tick", "run"):
                         result = supervisor.tick()
-                        save_json(ROOT / "state" / "health.json", {"at": utcnow(), "ok": True, "state": result.get("state"), "halt": store.get("runtime", "halt")})
+                        save_json(ROOT / "state" / "health.json", {"at": utcnow(), "ok": True,
+                                                                      "pid": __import__("os").getpid(),
+                                                                      "state": result.get("state"),
+                                                                      "halt": store.get("runtime", "halt")})
                     elif command == "halt":
                         supervisor.engine.halt(args.argument or "operator halt")
                         result = {"halt": True}
@@ -233,6 +237,8 @@ def main():
                 if args.command != "run":
                     raise
                 save_json(ROOT / "state" / "health.json", {"at": utcnow(), "ok": False, "error": str(exc)})
+                emit(store, "critical", "supervisor_loop", "supervisor tick failed", {"error": str(exc)[:300]})
+                supervisor.engine.halt("supervisor tick failed")
                 print(canonical({"error": str(exc), "at": utcnow()}), flush=True)
             if args.command != "run":
                 break
