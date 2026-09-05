@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""CLI boundary between Hermes workers and the deterministic trading engine."""
+import argparse
+import math
+import time
+import uuid
+from pathlib import Path
+
+from common import ROOT, Store, canonical, digest, load_config, read_json, save_json, state_lock, timestamp, utcnow
+from executor import Engine
+from market import quote, signal, snapshot
+from okx import OKX
+from risk_gate import evaluate, instrument_valid
+from schema import PROPOSAL, VERDICT, validate
+
+
+class Supervisor:
+    def __init__(self, store, exchange, config):
+        self.store, self.exchange, self.config = store, exchange, config
+        self.engine = Engine(store, exchange, config)
+
+    def seal_snapshot(self, symbol):
+        if symbol not in self.config["symbols"]:
+            raise ValueError("symbol not allowed")
+        value = snapshot(self.exchange, symbol, self.config)
+        self.store.put("snapshot", value["snapshot_id"], value, immutable=True)
+        return value
+
+    def scan(self):
+        instruments = {i["instId"]: i for i in self.exchange.instruments() if instrument_valid(i, self.config)}
+        eligible = []
+        for ticker in self.exchange.tickers():
+            symbol = ticker["instId"]
+            if symbol not in instruments:
+                continue
+            try:
+                _, _, last = quote(ticker, self.config)
+                # SWAP volCcy24h is base currency, not contracts.
+                volume = float(ticker["volCcy24h"])*last
+                if math.isfinite(volume) and volume >= self.config["min_quote_volume_24h"]:
+                    eligible.append((volume, symbol))
+            except (ValueError, KeyError):
+                continue
+        snapshots, skipped = [], []
+        for _, symbol in sorted(eligible, reverse=True)[:self.config["scan_top_n"]]:
+            try:
+                s = self.seal_snapshot(symbol)
+                projection = {k: v for k, v in s.items() if not k.startswith("candles_")}
+                projection["instrument"] = instruments[symbol]
+                projection["proposed_id"] = uuid.uuid4().hex
+                projection["signals"] = {d: {c: signal(s, d, c) for c in "ABC"} for d in ("long", "short")}
+                snapshots.append(projection)
+            except Exception as exc:
+                skipped.append({"symbol": symbol, "reason": str(exc)})
+        self.store.event("scan", {"symbols": [s["symbol"] for s in snapshots], "skipped": skipped})
+        return {"policy": self.config, "snapshots": snapshots, "skipped": skipped}
+
+    def submit(self, proposal):
+        validate(proposal, PROPOSAL)
+        pid = proposal["proposal_id"]
+        existing = self.store.get("proposal", pid)
+        if existing:
+            if existing["hash"] != digest(proposal):
+                raise ValueError("immutable proposal ID already exists with different content")
+            return existing
+        s = self.store.get("snapshot", proposal["snapshot_id"])
+        if not s:
+            raise ValueError("snapshot must originate from supervisor scan")
+        gate = evaluate(proposal, s["price"], self.config, s)
+        record = {"proposal": proposal, "hash": digest(proposal), "policy_hash": digest(self.config),
+                  "state": "pending" if gate["ok"] else "rejected", "gate": gate, "submitted_at": time.time()}
+        if self.engine.active() or self.store.get("runtime", "halt"):
+            record.update(state="rejected", rejection="active_execution_or_halt")
+        for previous in self.store.all("proposal"):
+            old = previous["proposal"]
+            if (time.time()-previous["submitted_at"] < self.config["cooldown_seconds"]
+                    and old["symbol"] == proposal["symbol"] and old["direction"] == proposal["direction"]):
+                record.update(state="rejected", rejection="symbol_direction_cooldown")
+        self.store.put("proposal", pid, record, immutable=True)
+        return record
+
+    def pending(self):
+        self.expire()
+        return [p["proposal"]["proposal_id"] for p in self.store.all("proposal") if p["state"] == "pending"]
+
+    def expire(self):
+        for record in self.store.all("proposal"):
+            p = record["proposal"]
+            reason = None
+            if record["state"] in ("pending", "preparing", "reviewing", "approved") and time.time()-timestamp(p["created_at"]) >= self.config["proposal_ttl_seconds"]:
+                reason = "proposal_expired"
+            if record["state"] == "reviewing" and time.time()-record["review_started_at"] >= self.config["review_timeout_seconds"]:
+                reason = "review_timeout"
+            if record["state"] == "approved" and time.time()-record["approved_at"] >= self.config["approval_ttl_seconds"]:
+                reason = "approval_expired"
+            if reason:
+                record.update(state="rejected", rejection=reason)
+                self.store.put("proposal", p["proposal_id"], record)
+                self.store.event("rejected", {"proposal_id": p["proposal_id"], "reason": reason})
+
+    def review(self, pid):
+        with state_lock(self.store.root):
+            self.expire()
+            record = self.store.get("proposal", pid)
+            if not record or record["state"] != "pending":
+                raise ValueError("proposal is not pending")
+            record["state"] = "preparing"
+            self.store.put("proposal", pid, record)
+        # Fetch independently; the 90-second reasoning deadline starts after evidence preparation.
+        try:
+            s = self.seal_snapshot(record["proposal"]["symbol"])
+            gate = evaluate(record["proposal"], s["price"], self.config, s)
+        except Exception:
+            record.update(state="rejected", rejection="review_data_unavailable")
+            self.store.put("proposal", pid, record)
+            raise
+        if not gate["ok"]:
+            record.update(state="rejected", rejection="review_gate", gate=gate)
+            self.store.put("proposal", pid, record)
+            return record
+        with state_lock(self.store.root):
+            current = self.store.get("proposal", pid)
+            if current["state"] != "preparing":
+                raise ValueError("review expired during evidence preparation")
+            record.update(state="reviewing", review_id=uuid.uuid4().hex, review_started_at=time.time(),
+                          review_snapshot_id=s["snapshot_id"])
+            self.store.put("proposal", pid, record)
+        return {"proposal": record["proposal"], "proposal_hash": record["hash"], "review_id": record["review_id"],
+                "independent_snapshot": s, "gate": gate, "policy": self.config}
+
+    def verdict(self, value):
+        validate(value, VERDICT)
+        self.expire()
+        record = self.store.get("proposal", value["proposal_id"])
+        if not record or record["state"] != "reviewing":
+            raise ValueError("no live review; expired/rejected decisions cannot be revived")
+        if value["proposal_hash"] != record["hash"] or value["review_id"] != record["review_id"]:
+            raise ValueError("review/hash mismatch")
+        if value["decision"] == "pass" and value["reason_codes"] != ["no_objection"]:
+            raise ValueError("pass requires no_objection only")
+        if value["decision"] == "reject" and (not value["reason_codes"] or "no_objection" in value["reason_codes"]):
+            raise ValueError("reject requires a rejection reason")
+        record["verdict"] = value
+        record["state"] = "approved" if value["decision"] == "pass" else "rejected"
+        record["approved_at"] = time.time()
+        self.store.put("proposal", value["proposal_id"], record)
+        self.store.event("verdict", value)
+        return record
+
+    def ingest(self):
+        # Runtime alone accepts mailbox data. Malformed files are quarantined, never interpreted.
+        for folder, handler in (("proposals", self.submit), ("verdicts", self.verdict)):
+            for path in sorted((self.store.root / folder).glob("*.json")):
+                marker = self.store.get("inbox", folder + "/" + path.name)
+                if marker:
+                    continue
+                try:
+                    result = handler(read_json(path))
+                    state = result["state"]
+                except Exception as exc:
+                    state = "quarantined: " + str(exc).splitlines()[0]
+                self.store.put("inbox", folder + "/" + path.name, {"at": utcnow(), "result": state}, immutable=True)
+                self.store.event("inbox", {"path": folder + "/" + path.name, "result": state})
+
+    def tick(self):
+        self.ingest()
+        self.expire()
+        if self.engine.active():
+            return self.engine.tick()
+        for record in self.store.all("proposal"):
+            if record["state"] == "approved":
+                try:
+                    s = self.store.get("snapshot", record["review_snapshot_id"])
+                    self.engine.start(record, s)
+                    return self.engine.tick()
+                except Exception as exc:
+                    # Once an entry intent exists its slot must remain reserved for reconciliation.
+                    if not self.engine.active():
+                        record.update(state="rejected", rejection="entry_preflight: " + str(exc))
+                        self.store.put("proposal", record["proposal"]["proposal_id"], record)
+                    raise
+        return self.engine.tick()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["scan", "pending", "review", "submit", "verdict", "ingest", "tick", "run", "status", "halt", "schema", "doctor"])
+    parser.add_argument("argument", nargs="?")
+    args = parser.parse_args()
+    config = load_config()
+    if args.command == "schema":
+        print(canonical(VERDICT if args.argument == "verdict" else PROPOSAL))
+        return
+    store = Store()
+    supervisor = Supervisor(store, OKX(config), config)
+    try:
+        while True:
+            try:
+                # Slow public-data collection must never hold the trading engine lock.
+                if args.command in ("scan", "review"):
+                    result = supervisor.scan() if args.command == "scan" else supervisor.review(args.argument)
+                    print(canonical(result), flush=True)
+                    break
+                with state_lock():
+                    command = args.command
+                    if command == "scan":
+                        result = supervisor.scan()
+                    elif command == "pending":
+                        result = supervisor.pending()
+                    elif command == "review":
+                        result = supervisor.review(args.argument)
+                    elif command in ("submit", "verdict"):
+                        result = getattr(supervisor, command)(read_json(args.argument))
+                    elif command == "ingest":
+                        supervisor.ingest()
+                        result = {"pending": supervisor.pending()}
+                    elif command in ("tick", "run"):
+                        result = supervisor.tick()
+                        save_json(ROOT / "state" / "health.json", {"at": utcnow(), "ok": True, "state": result.get("state"), "halt": store.get("runtime", "halt")})
+                    elif command == "halt":
+                        supervisor.engine.halt(args.argument or "operator halt")
+                        result = {"halt": True}
+                    elif command == "doctor":
+                        exchange = supervisor.exchange
+                        result = {"mode": config["mode"], "account": exchange.account(), "positions": exchange.positions(),
+                                  "open_orders": exchange.pending_orders(), "algo_orders": exchange.algos(),
+                                  "instruments": [i["instId"] for i in exchange.instruments() if instrument_valid(i, config)]}
+                    else:
+                        result = {"mode": config["mode"], "active": supervisor.engine.active(), "halt": store.get("runtime", "halt"),
+                                  "proposals": [{"id": r["proposal"]["proposal_id"], "state": r["state"], "rejection": r.get("rejection")} for r in store.all("proposal")]}
+                print(canonical(result), flush=True)
+            except Exception as exc:
+                if args.command != "run":
+                    raise
+                save_json(ROOT / "state" / "health.json", {"at": utcnow(), "ok": False, "error": str(exc)})
+                print(canonical({"error": str(exc), "at": utcnow()}), flush=True)
+            if args.command != "run":
+                break
+            time.sleep(config["poll_seconds"])
+    finally:
+        store.close()
+
+
+if __name__ == "__main__":
+    main()

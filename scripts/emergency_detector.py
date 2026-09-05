@@ -7,9 +7,10 @@ import json
 import sys
 import subprocess
 import time
+import os
 from pathlib import Path
 
-STATE_DIR = Path("/opt/data/trading_system/state")
+STATE_DIR = Path(os.environ.get("TRADING_SYSTEM_ROOT", "/opt/data/trading_system")) / "state"
 TRIGGER_FILE = STATE_DIR / "emergency_trigger.json"
 ACTIVE_EXEC = STATE_DIR / "active_execution.json"
 
@@ -35,7 +36,9 @@ def check_emergency():
     if not ACTIVE_EXEC.exists():
         return
 
-    active = json.loads(ACTIVE_EXEC.read_text())
+    active = json.loads(ACTIVE_EXEC.read_text(encoding="utf-8"))
+    config_path = STATE_DIR / "config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
     proposal = active.get("proposal", {})
     symbol = proposal.get("symbol", "BTC-USDT-SWAP")
 
@@ -48,13 +51,15 @@ def check_emergency():
     latest = candles[0]
     prev = candles[1]
 
-    latest_open = float(latest[1])
     latest_close = float(latest[4])
     prev_close = float(prev[4])
+    # Use the full previous-close to current candle range; closes alone miss wicks.
+    latest_high = float(latest[2])
+    latest_low = float(latest[3])
+    change_pct = max(abs(latest_high - prev_close), abs(latest_low - prev_close), abs(latest_close - prev_close)) / prev_close
+    threshold = float(config.get("emergency_move_pct", 0.03))
 
-    change_pct = abs(latest_close - prev_close) / prev_close
-
-    if change_pct > 0.03:
+    if change_pct >= threshold:
         # 触发紧急退出
         trigger_data = {
             "triggered_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -69,7 +74,9 @@ def check_emergency():
         }
 
         TRIGGER_FILE.parent.mkdir(parents=True, exist_ok=True)
-        TRIGGER_FILE.write_text(json.dumps(trigger_data, indent=2))
+        temporary = TRIGGER_FILE.with_suffix(".tmp")
+        temporary.write_text(json.dumps(trigger_data, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(TRIGGER_FILE)
 
         # 输出到 stdout（会被 no_agent 模式捕获并发送）
         print(f"EMERGENCY TRIGGER: {symbol} {change_pct*100:.2f}% in 1min")

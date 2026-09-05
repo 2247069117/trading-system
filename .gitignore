@@ -5,6 +5,16 @@ __pycache__/
 state/active_execution.json
 state/emergency_trigger.json
 state/tmp/
+state/*.sqlite3*
+state/*.lock
+state/health.json
+state/emergency_votes.json
+state/snapshots/
+.venv/
+.env
+.env.*
+!.env.example
+*.log
 proposals/*.json
 verdicts/*.json
 executions/*.json

@@ -1,156 +1,148 @@
-"""
-共享工具：OKX API 调用、状态读写、JSON schema 校验
-"""
+"""Strict JSON, portable process locking and durable local state."""
+import hashlib
 import json
+import math
 import os
-import time
+import sqlite3
+import tempfile
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional, Dict, Any, List
 
-ROOT = Path("/opt/data/trading_system")
-PROPOSALS_DIR = ROOT / "proposals"
-VERDICTS_DIR = ROOT / "verdicts"
-EXECUTIONS_DIR = ROOT / "executions"
-ARCHIVE_DIR = ROOT / "archive"
-STATE_DIR = ROOT / "state"
-
-CONFIG_PATH = STATE_DIR / "config.json"
-ACTIVE_EXEC_PATH = STATE_DIR / "active_execution.json"
+ROOT = Path(os.environ.get("TRADING_SYSTEM_ROOT", Path(__file__).resolve().parents[1])).resolve()
 
 
-def load_config() -> Dict[str, Any]:
-    return json.loads(CONFIG_PATH.read_text())
+def utcnow():
+    return datetime.now(timezone.utc).isoformat()
 
 
-def save_json(path: Path, data: Dict[str, Any]) -> None:
+def timestamp(value):
+    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        raise ValueError("timezone required")
+    return dt.timestamp()
+
+
+def _invalid(value):
+    raise ValueError("non-finite JSON number: " + value)
+
+
+def _object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key: " + key)
+        result[key] = value
+    return result
+
+
+def decode(text):
+    return json.loads(text, parse_constant=_invalid, object_pairs_hook=_object)
+
+
+def read_json(path):
+    return decode(Path(path).read_text(encoding="utf-8"))
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def digest(value):
+    return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+def save_json(path, value):
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False))
+    fd, temporary = tempfile.mkstemp(prefix=".write-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(canonical(value) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
-def load_json(path: Path) -> Optional[Dict[str, Any]]:
-    if not path.exists():
-        return None
-    return json.loads(path.read_text())
+@contextmanager
+def state_lock(root=ROOT):
+    """OS releases the advisory lock after a crash; never delete the lock file."""
+    path = Path(root) / "state" / "runtime.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+            stream.seek(0)
+            if not stream.read(1):
+                stream.write(b"0")
+                stream.flush()
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(stream, fcntl.LOCK_UN)
 
 
-def get_active_execution() -> Optional[Dict[str, Any]]:
-    return load_json(ACTIVE_EXEC_PATH)
+class Store:
+    def __init__(self, root=ROOT):
+        self.root = Path(root)
+        (self.root / "state").mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(self.root / "state" / "runtime.sqlite3", timeout=10)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=FULL")
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS objects (
+                kind TEXT, id TEXT, payload TEXT NOT NULL, PRIMARY KEY(kind,id));
+            CREATE TABLE IF NOT EXISTS events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, kind TEXT, payload TEXT);
+        """)
+
+    def get(self, kind, key):
+        row = self.db.execute("SELECT payload FROM objects WHERE kind=? AND id=?", (kind, key)).fetchone()
+        return decode(row[0]) if row else None
+
+    def put(self, kind, key, value, immutable=False):
+        sql = "INSERT INTO objects VALUES (?,?,?)" if immutable else "INSERT OR REPLACE INTO objects VALUES (?,?,?)"
+        with self.db:
+            self.db.execute(sql, (kind, key, canonical(value)))
+
+    def all(self, kind):
+        return [decode(r[0]) for r in self.db.execute("SELECT payload FROM objects WHERE kind=? ORDER BY rowid", (kind,))]
+
+    def event(self, kind, value):
+        with self.db:
+            self.db.execute("INSERT INTO events(at,kind,payload) VALUES (?,?,?)", (utcnow(), kind, canonical(value)))
+
+    def close(self):
+        self.db.close()
 
 
-def set_active_execution(data: Optional[Dict[str, Any]]) -> None:
-    if data is None:
-        if ACTIVE_EXEC_PATH.exists():
-            ACTIVE_EXEC_PATH.unlink()
-    else:
-        save_json(ACTIVE_EXEC_PATH, data)
-
-
-def archive_proposal(proposal_id: str, outcome: str, metadata: Dict[str, Any]) -> None:
-    """归档提案到 archive/，outcome: 'executed' / 'rejected' / 'expired'"""
-    proposal_path = PROPOSALS_DIR / f"{proposal_id}_proposal.json"
-    verdict_path = VERDICTS_DIR / f"{proposal_id}_verdict.json"
-
-    archive_data = {
-        "proposal_id": proposal_id,
-        "outcome": outcome,
-        "archived_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "metadata": metadata,
-        "proposal": load_json(proposal_path),
-        "verdict": load_json(verdict_path),
-    }
-
-    archive_path = ARCHIVE_DIR / f"{proposal_id}_{outcome}.json"
-    save_json(archive_path, archive_data)
-
-    # 清理 proposals/verdicts 原始文件
-    if proposal_path.exists():
-        proposal_path.unlink()
-    if verdict_path.exists():
-        verdict_path.unlink()
-
-
-def list_recent_rejections(limit: int = 20) -> List[Dict[str, Any]]:
-    """读取最近 N 条被拒绝的提案归档"""
-    archives = sorted(ARCHIVE_DIR.glob("*_rejected.json"), key=lambda p: p.stat().st_mtime, reverse=True)
-    return [load_json(p) for p in archives[:limit]]
-
-
-def count_rejection_tags(tag: str, lookback: int = 20) -> int:
-    """统计某个拒绝标签在最近 N 条归档中出现的次数"""
-    recent = list_recent_rejections(limit=lookback)
-    count = 0
-    for item in recent:
-        verdict = item.get("verdict") or {}
-        tags = verdict.get("rejection_tags", [])
-        if tag in tags:
-            count += 1
-    return count
-
-
-def gen_proposal_id() -> str:
-    """生成提案 ID：YYYYMMDD_HHMM"""
-    return time.strftime("%Y%m%d_%H%M", time.gmtime())
-
-
-# OKX MCP 工具调用封装（通过 hermes_tools 或 MCP）
-def okx_market_ticker(inst_id: str) -> Dict[str, Any]:
-    """获取 tiker 数据"""
-    # 实际调用通过 MCP 工具，此处仅为占位
-    # 在 agent 中直接调用 mcp__okx_trade_mcp__market_get_ticker
-    raise NotImplementedError("在 agent 中通过 MCP 调用")
-
-
-def okx_candles(inst_id: str, bar: str = "1H", limit: int = 48) -> List[Dict]:
-    raise NotImplementedError("在 agent 中通过 MCP 调用")
-
-
-def okx_atr(inst_id: str, period: int = 14, bar: str = "1H", limit: int = 100) -> float:
-    """计算 ATR"""
-    candles = okx_candles(inst_id, bar, limit)
-    if len(candles) < period + 1:
-        raise ValueError(f"K线数量不足: {len(candles)} < {period+1}")
-
-    # OKX candles 格式：[ts, o, h, l, c, vol, volCcy, volCcyQuote, confirm]
-    trs = []
-    for i in range(1, len(candles)):
-        high = float(candles[i][2])
-        low = float(candles[i][3])
-        prev_close = float(candles[i-1][4])
-        tr = max(high - low, abs(high - prev_close), abs(low - prev_close))
-        trs.append(tr)
-
-    # 简单平均（可以用 EMA 更精确）
-    atr = sum(trs[-period:]) / period
-    return atr
-
-
-def calculate_atr_percentile(inst_id: str, period: int, bar: str, lookback_days: int, percentile: int) -> tuple[float, float]:
-    """
-    返回 (当前 ATR, 历史分位数阈值)
-    """
-    # 估算需要的 K 线数量：1H bar * 24 * lookback_days
-    limit = 24 * lookback_days + period + 10
-    candles = okx_candles(inst_id, bar, limit)
-
-    if len(candles) < period + 1:
-        raise ValueError(f"K线数量不足: {len(candles)}")
-
-    # 计算每根 K 线的 ATR
-    atrs = []
-    for i in range(period, len(candles)):
-        trs = []
-        for j in range(i - period + 1, i + 1):
-            high = float(candles[j][2])
-            low = float(candles[j][3])
-            prev_close = float(candles[j-1][4])
-            tr = max(high - low, abs(high - prev_close), abs(low - prev_close))
-            trs.append(tr)
-        atr = sum(trs) / period
-        atrs.append(atr)
-
-    current_atr = atrs[-1]
-    sorted_atrs = sorted(atrs[:-1])  # 排除当前
-    idx = int(len(sorted_atrs) * percentile / 100)
-    threshold = sorted_atrs[idx] if idx < len(sorted_atrs) else sorted_atrs[-1]
-
-    return current_atr, threshold
+def load_config(root=ROOT):
+    config = read_json(Path(root) / "state" / "config.json")
+    if config["version"] != 2 or config["mode"] not in ("demo", "live"):
+        raise ValueError("version 2 config and explicit demo/live mode required")
+    for key in ("max_risk_pct", "max_margin_pct", "max_notional_pct", "daily_drawdown_pct",
+                "max_spread_pct", "slippage_pct", "taker_fee_pct", "funding_reserve_pct"):
+        value = config[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 < value <= 1:
+            raise ValueError("invalid config: " + key)
+    if config["max_risk_pct"] > 0.005 or not 1 <= config["max_leverage"] <= 3:
+        raise ValueError("risk ceiling is 0.5% equity; leverage ceiling is 3")
+    if config["max_margin_pct"] > 0.3 or config["daily_drawdown_pct"] > 0.03:
+        raise ValueError("margin ceiling 30%; daily drawdown ceiling 3%")
+    if not 30 <= config["proposal_ttl_seconds"] <= 900 or not 1 <= config["poll_seconds"] <= 30:
+        raise ValueError("invalid TTL or poll interval")
+    if config["mode"] == "live" and os.environ.get("TRADING_ENABLE_LIVE") != "YES":
+        raise ValueError("live mode also requires TRADING_ENABLE_LIVE=YES")
+    return config
