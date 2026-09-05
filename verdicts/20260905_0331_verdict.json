@@ -1,0 +1,49 @@
+{
+  "proposal_id": "20260905_0331",
+  "verdict_at": "2026-09-05T03:37:30Z",
+  "verifier": "kimi-k3",
+  "decision": "reject",
+  "rejection_tags": [
+    "rr_too_low",
+    "technical_form_invalid",
+    "sl_in_noise_zone"
+  ],
+  "reasoning": "三重硬伤否决：(1) R:R 用 TP1 独立核算 = (81000-79550)/(79550-78600) = 1.526，远低于 2.0 阈值；Proposer 声称 3.1 但那是 TP2 的 R:R，违反验证规则「必须基于 TP1」。(2) Condition A 硬性要求 RSI(1H)<40，实测 44.97（提案 44.79），未达标。提案承认这一点并以「长下影+缩量子条件替代满足」为由硬过，但 verifier 流程明确列出该检查项为强制项，不可替代。(3) 提案称 SL 78600 距 24h low 78610.6 有 50 USD 缓冲，实算为 10.6 USD，SL 几乎贴在 24h 低点下沿，在 1H ATR(310) 的噪声范围内，极易被扫出。附加问题：03:30 K 线状态=0（未完成）却被用作「长下影 wick/body=2.76」形态证据；03:00 闭合柱 wick/body 实际仅 1.84，缩量仅 10.7% 远低于 30% 阈值。提案同样数字陈述存在多处失实。",
+  "checks": {
+    "entry_deviation_pct": 0.000124,
+    "calculated_rr_tp1": 1.526,
+    "calculated_rr_tp2": 3.105,
+    "leverage_ok": true,
+    "position_ok": true,
+    "market_data_fresh": true,
+    "rsi_1h_actual": 44.97,
+    "rsi_1h_required": "<40",
+    "rsi_check_passed": false,
+    "pullback_pct": 2.25,
+    "pullback_ok": true,
+    "macd_4h_dif": 483.8,
+    "macd_4h_dea": 452.9,
+    "macd_4h_zero_above": true,
+    "funding_rate_pct": -0.0017,
+    "funding_rate_ok": true,
+    "wick_ratio_actual_0300_closed": 1.84,
+    "wick_ratio_actual_0330_incomplete": 1.98,
+    "wick_ratio_used_by_proposer": 2.76,
+    "vol_contraction_actual_pct": 10.7,
+    "vol_contraction_required_pct": 30,
+    "vol_contraction_ok": false,
+    "sl_buffer_actual_usd": 10.6,
+    "sl_buffer_claimed_usd": 50,
+    "atr_1h": 310.09,
+    "sl_in_noise_zone": true,
+    "technical_form_valid": false
+  },
+  "concerns": [
+    "入场价 79550 距现价 79559.9 仅 0.012%，但 1H K 线连续显示买盘疲弱（03:30 未完成但 body=30 仅 0.04%），缺乏真实承接",
+    "Proposer 引用 03:30 status=0 未完成 K 线作为形态证据 — 在决策中应排除未完成数据",
+    "提案中 'SL 50 USD 缓冲' 与实际 10.6 USD 不符，文档失实",
+    "同一 Condition A 在 03:02 已由 Proposer 自身因 RSI 不达标跳过（no_signal），仅 30 分钟后再次提交，本质条件未变",
+    "OI 21.77B 稳定并不构成做多理由 — 稳定可向上也可向下突破"
+  ],
+  "timeout": false
+}
