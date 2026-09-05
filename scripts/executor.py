@@ -25,6 +25,34 @@ class Engine:
         self.store.put("runtime", "halt", {"at": utcnow(), "reason": reason})
         self.store.event("halt", {"reason": reason})
 
+    def reconcile_account(self):
+        """Fail closed when the exchange contains state this process did not claim."""
+        execution = self.active()
+        positions = self.exchange.positions()
+        pending = self.exchange.pending_orders()
+        algos = self.exchange.algos()
+        if execution is None:
+            if positions or pending or algos:
+                self.halt("orphan exchange state without a local execution")
+                return False
+            return True
+        symbol = execution["proposal"]["symbol"]
+        if any(row.get("instId") != symbol for row in positions):
+            self.halt("position for an unexpected symbol")
+            return False
+        known_orders = {execution.get("entry_id")}
+        known_orders.update(a.get("client_id") for a in execution.get("orders", []))
+        if execution.get("pending_close"):
+            known_orders.add(execution["pending_close"].get("client_id"))
+        unknown_orders = [row for row in pending
+                          if row.get("instId") != symbol or row.get("clOrdId") not in known_orders]
+        unknown_algos = [row for row in algos
+                         if row.get("instId") != symbol or row.get("algoClOrdId") != execution.get("stop_id")]
+        if unknown_orders or unknown_algos:
+            self.halt("orphan exchange order or algo order")
+            return False
+        return True
+
     def drawdown(self, account):
         day = utcnow()[:10]
         baseline = self.store.get("equity", day)
@@ -60,6 +88,7 @@ class Engine:
         self.exchange.set_leverage(p["symbol"], p["leverage"])
         e = {"id": uuid.uuid4().hex, "proposal_id": p["proposal_id"], "proposal": p,
              "state": "entry_requested", "mode": self.config["mode"], "plan": plan,
+             "account_equity": float(account["equity"]),
              "created_at": time.time(), "entry_id": uuid.uuid4().hex,
              "stop_id": uuid.uuid4().hex, "orders": [], "tp1_done": False, "time_reduced": False}
         # Persist intent BEFORE the network request; a crash never permits a second entry.
@@ -71,7 +100,10 @@ class Engine:
                 "px": plan["limit_price"], "sz": plan["quantity"], "clOrdId": e["entry_id"]}
         self.store.event("entry_intent", body)
         try:
-            self.store.event("entry_response", self.exchange.place_order(body))
+            response = self.exchange.place_order(body)
+            e["entry_response"] = response
+            self.save(e)
+            self.store.event("entry_response", response)
         except ExchangeError:
             self.halt("entry result unresolved; reconcile stored client ID, never resubmit")
             raise
@@ -98,7 +130,9 @@ class Engine:
         for algo in self.exchange.algos(e["proposal"]["symbol"]):
             if algo.get("algoClOrdId") == e["stop_id"]:
                 self.exchange.cancel_stop(e["proposal"]["symbol"], algo["algoId"])
-        e.update(state="closed", closed_at=time.time(), close_reason=reason)
+        e["exit_reason"] = e.get("exit_reason") or reason
+        e["settlement"] = self._settle(e)
+        e.update(state="closed", closed_at=time.time(), close_reason=e["exit_reason"])
         self.save(e)
         record = self.store.get("proposal", e["proposal_id"])
         record["state"] = "closed"
@@ -131,7 +165,10 @@ class Engine:
                 "reduceOnly": "true", "algoClOrdId": e["stop_id"]}
         self.store.event("stop_intent", body)
         try:
-            self.store.event("stop_response", self.exchange.place_stop(body))
+            response = self.exchange.place_stop(body)
+            e["stop_response"] = response
+            self.save(e)
+            self.store.event("stop_response", response)
         except ExchangeError:
             self.halt("stop attachment failed or unresolved; close position")
             return False
@@ -149,9 +186,101 @@ class Engine:
                 "side": "sell" if e["proposal"]["direction"] == "long" else "buy", "ordType": "market",
                 "sz": str(size), "reduceOnly": "true", "clOrdId": client_id}
         self.store.event("close_intent", body)
-        self.store.event("close_response", self.exchange.place_order(body))
+        try:
+            response = self.exchange.place_order(body)
+            action["request_response"] = response
+            self.save(e)
+            self.store.event("close_response", response)
+        except ExchangeError:
+            self.halt("close result unresolved; reconcile stored client ID, never resubmit")
+            raise
+
+    def _update_excursion(self, execution, price):
+        entry = dec(execution["entry_price"])
+        sign = dec(1 if execution["proposal"]["direction"] == "long" else -1)
+        move = float(sign * (dec(price) - entry) / entry)
+        execution["last_price"] = float(price)
+        execution["mfe_pct"] = max(execution.get("mfe_pct", 0.0), move)
+        execution["mae_pct"] = min(execution.get("mae_pct", 0.0), move)
+
+    def _settle(self, execution):
+        """Build an immutable result record from exchange fills and funding bills."""
+        proposal_id = execution["proposal_id"]
+        existing = self.store.get("trade_result", proposal_id)
+        if existing:
+            return existing
+        symbol = execution["proposal"]["symbol"]
+        entry_ids = {execution.get("entry_id")}
+        entry_order = execution.get("entry_order") or execution.get("entry_response") or {}
+        entry_ord_ids = {entry_order.get("ordId")} - {None}
+        exit_ids = {a.get("client_id") for a in execution.get("orders", [])}
+        exit_ids.add(execution.get("stop_id"))
+        exit_ord_ids = {a.get("exchange_order", {}).get("ordId") for a in execution.get("orders", [])}
+        exit_ord_ids.discard(None)
+        fill_error = None
+        try:
+            fills = self.exchange.fills(symbol, after=int(execution.get("entry_at", execution["created_at"])*1000)-1000)
+        except Exception as exc:
+            fills = []
+            fill_error = str(exc)
+            self.store.event("settlement_warning", {"proposal_id": proposal_id, "reason": fill_error})
+        entry_side = "buy" if execution["proposal"]["direction"] == "long" else "sell"
+        entry_qty = entry_notional = exit_qty = exit_notional = fees = 0.0
+        fill_count = 0
+        for fill in fills:
+            if fill.get("clOrdId") not in entry_ids | exit_ids and fill.get("ordId") not in entry_ord_ids | exit_ord_ids:
+                continue
+            qty, price = float(fill.get("fillSz") or 0), float(fill.get("fillPx") or 0)
+            if qty <= 0 or price <= 0:
+                continue
+            fill_count += 1
+            fees += float(fill.get("fee") or 0)
+            if fill.get("side") == entry_side:
+                entry_qty += qty
+                entry_notional += qty * price
+            else:
+                exit_qty += qty
+                exit_notional += qty * price
+        funding = 0.0
+        try:
+            for bill in self.exchange.bills(symbol, after=int(execution.get("entry_at", execution["created_at"])*1000)-1000):
+                if str(bill.get("type")) == "8":
+                    funding += float(bill.get("balChg") or 0)
+        except Exception as exc:
+            self.store.event("settlement_warning", {"proposal_id": proposal_id, "reason": str(exc)})
+        sign = 1 if execution["proposal"]["direction"] == "long" else -1
+        avg_entry = entry_notional / entry_qty if entry_qty else float(execution.get("entry_price") or 0)
+        gross = sign * (exit_notional - avg_entry * exit_qty)
+        net = gross + fees + funding
+        equity = float(execution.get("account_equity") or 0)
+        result = {"schema_version": 2, "proposal_id": proposal_id, "execution_id": execution["id"],
+                  "strategy_hash": digest(execution["proposal"]), "symbol": symbol,
+                  "direction": execution["proposal"]["direction"], "entry_qty": entry_qty,
+                  "exit_qty": exit_qty, "avg_entry_price": avg_entry,
+                  "gross_pnl": gross, "fees": fees, "funding": funding, "net_pnl": net,
+                  "net_pnl_pct": net/equity if equity else None, "mfe_pct": execution.get("mfe_pct", 0.0),
+                  "mae_pct": execution.get("mae_pct", 0.0), "exit_reason": execution.get("exit_reason", "unknown"),
+                  "closed_at": utcnow(), "settlement_status": "complete" if fill_count else "pending_exchange_fills",
+                  "settlement_error": fill_error}
+        if fill_count:
+            self.store.put("trade_result", proposal_id, result, immutable=True)
+        return result
+
+    def settle_pending(self):
+        """Retry fill/bill collection without reopening a closed position."""
+        results = []
+        for execution in self.store.all("execution"):
+            if execution.get("state") == "closed" and not self.store.get("trade_result", execution["proposal_id"]):
+                result = self._settle(execution)
+                if result["settlement_status"] == "complete":
+                    self.store.put("trade_result", execution["proposal_id"], result, immutable=True)
+                results.append(result)
+        return results
 
     def tick(self):
+        if not self.reconcile_account():
+            return {"state": "halted", "halt": self.store.get("runtime", "halt")}
+        self.settle_pending()
         e = self.active()
         if not e:
             return {"state": "idle", "halt": self.store.get("runtime", "halt")}
@@ -197,6 +326,7 @@ class Engine:
                     e["tp1_done"] = True
                 if reason == "time_reduce":
                     e["time_reduced"] = True
+                e["exit_reason"] = reason
             self.save(e)
             size = self._position(e)
         if size == 0:
@@ -223,6 +353,7 @@ class Engine:
         ticker = self.exchange.ticker(symbol)
         bid, ask, last = quote(ticker, self.config)
         price = bid if p["direction"] == "long" else ask
+        self._update_excursion(e, price)
         sign = 1 if p["direction"] == "long" else -1
         samples = [s for s in e.get("samples", []) if time.time()-s[0] <= 60]
         emergency = any(sign*(last-s[1])/s[1] <= -self.config["emergency_move_pct"] for s in samples)

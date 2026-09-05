@@ -12,6 +12,8 @@ The default is `demo`. Live trading additionally requires `TRADING_ENABLE_LIVE=Y
 4. `python scripts/supervisor.py verdict verdict.json` promotes a valid pass to `approved`; `tick` atomically claims the single execution slot and starts the deterministic executor.
 5. `python scripts/supervisor.py run` continuously reconciles OKX by client order ID, maintains reduce-only stops, handles partial fills/time stops, and records append-only events in `state/runtime.sqlite3`.
 
+Each tick first checks for orphan positions, pending orders or algo orders. A closed execution is settled from OKX fills and funding bills; the ledger records gross/net PnL, fees, funding, MFE, MAE, exit reason and strategy hash. If fills are temporarily unavailable, settlement remains pending and is retried on a later tick without reopening the position.
+
 No model may place, cancel or modify an order. Emergency closes are deterministic reduce-only closes; model dual-sign approval is not used for a protective action. `scripts/emergency_detector.py` is a compatibility wrapper that delegates to `supervisor tick`; it does not require an `okx` CLI.
 
 ## Contracts and tests

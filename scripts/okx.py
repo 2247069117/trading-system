@@ -108,6 +108,22 @@ class OKX:
     def positions(self):
         return [r for r in self.request("GET", "/api/v5/account/positions", {"instType": "SWAP"}, private=True) if float(r["pos"]) != 0]
 
+    def fills(self, symbol=None, after=None):
+        params = {"instType": "SWAP", "limit": "100"}
+        if symbol:
+            params["instId"] = symbol
+        if after:
+            params["after"] = str(after)
+        return self.request("GET", "/api/v5/trade/fills", params, private=True)
+
+    def bills(self, symbol=None, after=None):
+        params = {"instType": "SWAP", "ccy": "USDT", "limit": "100"}
+        if symbol:
+            params["instId"] = symbol
+        if after:
+            params["after"] = str(after)
+        return self.request("GET", "/api/v5/account/bills", params, private=True)
+
     def pending_orders(self):
         return self.request("GET", "/api/v5/trade/orders-pending", {"instType": "SWAP"}, private=True)
 

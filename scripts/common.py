@@ -120,6 +120,19 @@ class Store:
     def all(self, kind):
         return [decode(r[0]) for r in self.db.execute("SELECT payload FROM objects WHERE kind=? ORDER BY rowid", (kind,))]
 
+    def events(self, kind=None, limit=None):
+        sql = "SELECT seq,at,kind,payload FROM events"
+        args = []
+        if kind:
+            sql += " WHERE kind=?"
+            args.append(kind)
+        sql += " ORDER BY seq"
+        if limit:
+            sql += " LIMIT ?"
+            args.append(int(limit))
+        return [{"seq": row[0], "at": row[1], "kind": row[2], "payload": decode(row[3])}
+                for row in self.db.execute(sql, args)]
+
     def event(self, kind, value):
         with self.db:
             self.db.execute("INSERT INTO events(at,kind,payload) VALUES (?,?,?)", (utcnow(), kind, canonical(value)))

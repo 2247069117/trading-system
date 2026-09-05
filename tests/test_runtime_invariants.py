@@ -9,6 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
 from common import Store, digest
 from risk_gate import evaluate
+from executor import Engine
 
 
 class RuntimeInvariantTests(unittest.TestCase):
@@ -45,6 +46,41 @@ class RuntimeInvariantTests(unittest.TestCase):
         store.put("proposal", self.proposal["proposal_id"], self.proposal, immutable=True)
         with self.assertRaises(Exception):
             store.put("proposal", self.proposal["proposal_id"], self.proposal, immutable=True)
+        store.close()
+
+    def test_orphan_exchange_state_trips_halt(self):
+        class Exchange:
+            def positions(self):
+                return [{"instId": "BTC-USDT-SWAP", "pos": "1"}]
+            def pending_orders(self):
+                return []
+            def algos(self):
+                return []
+        store = Store(self.root)
+        engine = Engine(store, Exchange(), self.config)
+        self.assertFalse(engine.reconcile_account())
+        self.assertIsNotNone(store.get("runtime", "halt"))
+        store.close()
+
+    def test_settlement_uses_fill_ids_and_direction(self):
+        class Exchange:
+            def fills(self, symbol, after=None):
+                return [
+                    {"clOrdId": "entry", "side": "sell", "fillSz": "2", "fillPx": "100", "fee": "-0.1"},
+                    {"clOrdId": "exit", "side": "buy", "fillSz": "2", "fillPx": "90", "fee": "-0.1"},
+                ]
+            def bills(self, symbol, after=None):
+                return [{"type": "8", "balChg": "-0.05"}]
+        store = Store(self.root)
+        engine = Engine(store, Exchange(), self.config)
+        execution = {"id": "c"*32, "proposal_id": self.proposal["proposal_id"], "proposal": dict(self.proposal, direction="short"),
+                     "entry_id": "entry", "stop_id": "stop", "entry_order": {"ordId": "entry-order"},
+                     "orders": [{"client_id": "exit"}], "entry_at": 1, "created_at": 1, "entry_price": 100,
+                     "account_equity": 100, "exit_reason": "tp2"}
+        result = engine._settle(execution)
+        self.assertAlmostEqual(result["gross_pnl"], 20.0)
+        self.assertAlmostEqual(result["net_pnl"], 19.75)
+        self.assertEqual(result["settlement_status"], "complete")
         store.close()
 
 
