@@ -162,7 +162,8 @@ R:R = (tp1 - entry_high) / (entry_high - stop_loss)
 - `verdicts/<proposal_id>_verdict.json` 的完整路径
 - 一句话总结（pass/reject + 核心原因）
 
-如果 pass，Executor 会接管；如果 reject，Proposer 本轮作废。
+如果 pass：写入 `state/active_execution.json`，Executor 下轮接管。
+如果 reject：归档提案+verdict 到 `archive/`，本轮结束。
 
 ## 时间管理
 

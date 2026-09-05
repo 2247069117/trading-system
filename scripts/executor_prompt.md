@@ -33,6 +33,7 @@
 2. 下单参数：
    - 标的：`proposal.symbol`
    - 方向：`proposal.direction`（long → buy, short → sell）
+   - 账户权益：调用 `okx_account_get_balance` 获取 USDT 权益
    - 数量：`proposal.position.size_pct × account_equity / proposal.position.leverage / current_price`
    - 杠杆：`proposal.position.leverage`
 
@@ -117,7 +118,7 @@
 
 触发条件（必须同时满足）：
 1. 1 分钟内价格异动 >3%（调用 `okx_market_candles(bar="1m", limit=2)` 计算）
-2. Proposer 和 Verifier 双签（调用两个 agent，都同意才执行）
+2. 检查 `state/emergency_votes.json` 是否存在且 `proposer_sign=true` 且 `verifier_sign=true`
 
 执行：
 - 立即市价全平
