@@ -14,6 +14,7 @@ from analytics import summarize
 from watchdog import run_once
 from replay import replay
 from strategy_registry import register, score, promote
+from canary import tick as canary_tick
 
 
 class RuntimeInvariantTests(unittest.TestCase):
@@ -142,6 +143,25 @@ class RuntimeInvariantTests(unittest.TestCase):
         promoted = promote(store, "baseline", "challenger-1", "canary", report, "operator")
         self.assertEqual(promoted["status"], "canary")
         self.assertEqual(promote(store, "baseline", "challenger-1", "active", report, "operator")["status"], "active")
+        store.close()
+
+    def test_canary_uses_snapshots_without_exchange_orders(self):
+        store = Store(self.root)
+        register(store, "baseline", "canary-1", "a" * 64, "market-2", "b" * 64, "canary")
+        features = {"atr": 2.0, "atr_p95": 10.0, "rsi_1h": 45.0, "rsi_4h": 60.0,
+                    "macd_dif": 1.0, "macd_dea": 1.0, "high_24h": 101.0, "low_24h": 90.0,
+                    "high_7d": 99.0, "low_7d": 90.0, "closed_4h": 100.0, "closed_1h": 100.0,
+                    "volume_4h_ratio": 2.0, "lower_wick_ratio": 2.0, "upper_wick_ratio": 1.0}
+        for index, price in enumerate((100.0, 110.0)):
+            store.put("snapshot", f"c{index}", {"snapshot_id": f"{index+10:032x}",
+                                                  "created_at": f"2026-09-05T01:0{index}:00+00:00",
+                                                  "symbol": "BTC-USDT-SWAP", "price": price,
+                                                  "features": dict(features), "funding": 0.0}, immutable=True)
+        result = canary_tick(store, {"canary_max_open_positions": 1, "taker_fee_pct": .0006})
+        self.assertEqual(result["opened"], 1)
+        self.assertEqual(result["closed"], 1)
+        self.assertEqual(len(store.all("canary_result")), 1)
+        self.assertEqual(store.all("canary_result")[0]["exit_reason"], "tp1")
         store.close()
 
 

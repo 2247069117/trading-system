@@ -10,5 +10,6 @@ This repository is a risk-controlled workflow, not a standalone exchange client.
 6. Run `python scripts/watchdog.py --run` as a separate process. It checks `health.json`, SQLite integrity/state, and orphan exchange state. Configure `TRADING_ALERT_WEBHOOK_URL` for an external JSON alert sink. A failed heartbeat or reconciliation writes a persistent halt and must be cleared by an operator.
 7. Run `emergency_detector.py` as a compatibility cron if needed. It delegates to `supervisor tick`; protective closes are deterministic and do not require model dual-sign approval.
 8. Run `python scripts/analytics.py` on a separate schedule. Its learning candidates are read-only recommendations and require backtest plus operator approval before any policy change.
+9. For a registered canary version, run `python scripts/canary.py tick` after each snapshot scan and inspect `python scripts/canary.py status`. Canary positions are virtual and never call private OKX order APIs.
 
 Set `mode` to `live` only after paper-trading evidence, and set `TRADING_ENABLE_LIVE=YES` in the Hermes process environment. Keep API keys outside the repository.

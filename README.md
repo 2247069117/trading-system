@@ -24,6 +24,8 @@ Register and inspect versions with `python scripts/strategy_registry.py list` an
 
 For a new version, first register its immutable hashes with `strategy_registry.py register`, run `replay.py`, score it, then promote to canary. Only after canary validation may an operator promote it to active; retire the old active version first. These commands update SQLite status and append an audit event.
 
+Run `python scripts/canary.py tick` after each snapshot scan. A registered `canary` strategy receives shadow positions using the same signal, ATR stop and TP1 rules, but no exchange orders. Inspect `python scripts/canary.py status`; canary results are separate from live `trade_result` records and every promotion still requires an operator action.
+
 ## Contracts and tests
 
 - `scripts/schema.py`: JSON Schema v2 and direction-aware R:R.

@@ -29,5 +29,6 @@
   "allow_weak_signals": false,
   "challenger_min_samples": 50,
   "challenger_min_profit_factor": 1.2,
-  "challenger_max_drawdown_ratio": 0.50
+  "challenger_max_drawdown_ratio": 0.50,
+  "canary_max_open_positions": 1
 }
