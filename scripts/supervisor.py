@@ -32,7 +32,29 @@ class Supervisor:
         self.store.put("snapshot", value["snapshot_id"], value, immutable=True)
         return value
 
+    def refresh_dynamic_symbols(self):
+        """Remove instruments whose minimum order exceeds the current notional cap."""
+        configured = set(self.config["symbols"])
+        try:
+            equity = float(self.exchange.account()["equity"])
+            cap = equity * float(self.config["max_notional_pct"])
+            instruments = {i["instId"]: i for i in self.exchange.instruments()
+                           if i["instId"] in configured and instrument_valid(i, {**self.config, "symbols": list(configured)})}
+            prices = {t["instId"]: quote(t, self.config)[2] for t in self.exchange.tickers()}
+            eligible = []
+            for symbol, instrument in instruments.items():
+                contract = float(instrument["ctVal"]) * float(instrument.get("ctMult") or 1)
+                minimum = float(instrument["minSz"]) * contract * prices[symbol]
+                if minimum <= cap:
+                    eligible.append(symbol)
+            self.config["symbols"] = sorted(eligible)
+            return self.config["symbols"]
+        except (KeyError, TypeError, ValueError, ZeroDivisionError):
+            self.config["symbols"] = []
+            return []
+
     def scan(self):
+        self.refresh_dynamic_symbols()
         instruments = {i["instId"]: i for i in self.exchange.instruments() if instrument_valid(i, self.config)}
         eligible = []
         for ticker in self.exchange.tickers():

@@ -30,6 +30,7 @@ Run `python scripts/canary.py tick` after each snapshot scan. A registered `cana
 
 - `scripts/schema.py`: JSON Schema v2 and direction-aware R:R.
 - `scripts/risk_gate.py`: fail-closed risk, fee/funding reserve, tick/lot/contract sizing.
+- The configured `symbols` list is a candidate pool. Each scan dynamically removes contracts whose exchange minimum order exceeds the current `max_notional_pct` equity cap; the risk ceiling and allow-list rules remain unchanged.
 - `scripts/okx.py`: REST adapter with demo/live credential separation and unknown-write-result handling.
 - `scripts/market.py`: confirmed-candle validation, ATR percentile, RSI/MACD and signal evidence.
 - `scripts/supervisor.py`: inbox quarantine, TTLs, immutable hashes, review state machine and approval boundary.
