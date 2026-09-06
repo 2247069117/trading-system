@@ -41,9 +41,19 @@ class Supervisor:
             cap = equity * float(self.config["max_notional_pct"])
             instruments = {i["instId"]: i for i in self.exchange.instruments()
                            if i["instId"] in configured and instrument_valid(i, {**self.config, "symbols": list(configured)})}
-            prices = {t["instId"]: quote(t, self.config)[2] for t in self.exchange.tickers()}
+            prices = {}
+            for ticker in self.exchange.tickers():
+                if ticker.get("instId") not in configured:
+                    continue
+                try:
+                    prices[ticker["instId"]] = quote(ticker, self.config)[2]
+                except (KeyError, TypeError, ValueError):
+                    # A malformed or stale ticker only disqualifies that symbol.
+                    continue
             eligible = []
             for symbol, instrument in instruments.items():
+                if symbol not in prices:
+                    continue
                 contract = float(instrument["ctVal"]) * float(instrument.get("ctMult") or 1)
                 minimum = float(instrument["minSz"]) * contract * prices[symbol]
                 if minimum <= cap:
