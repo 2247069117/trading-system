@@ -19,6 +19,7 @@ from strategy_registry import register
 class Supervisor:
     def __init__(self, store, exchange, config):
         self.store, self.exchange, self.config = store, exchange, config
+        self.candidate_symbols = tuple(config["symbols"])
         self.engine = Engine(store, exchange, config)
         # Ensure every live proposal has a registered immutable baseline identity.
         register(store, config["strategy_id"], config["strategy_version"],
@@ -34,7 +35,7 @@ class Supervisor:
 
     def refresh_dynamic_symbols(self):
         """Remove instruments whose minimum order exceeds the current notional cap."""
-        configured = set(self.config["symbols"])
+        configured = set(self.candidate_symbols)
         try:
             equity = float(self.exchange.account()["equity"])
             cap = equity * float(self.config["max_notional_pct"])
