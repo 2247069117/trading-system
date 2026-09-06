@@ -2,12 +2,14 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
-from common import Store, digest
+from common import Store, digest, save_json, utcnow
 from risk_gate import evaluate
 from executor import Engine
 from analytics import summarize
@@ -15,6 +17,7 @@ from watchdog import run_once
 from replay import replay
 from strategy_registry import register, score, promote
 from canary import tick as canary_tick
+from supervisor import Supervisor
 
 
 class RuntimeInvariantTests(unittest.TestCase):
@@ -99,13 +102,93 @@ class RuntimeInvariantTests(unittest.TestCase):
         self.assertIn("disclaimer", report)
         store.close()
 
-    def test_missing_heartbeat_halts_unattended_runtime(self):
+    def test_missing_heartbeat_halts_after_consecutive_failures(self):
         config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())
         (self.root / "state" / "config.json").write_text(json.dumps(config))
-        result = run_once(self.root)
-        self.assertFalse(result["ok"])
+        with patch.dict(os.environ, {"TRADING_ENABLE_LIVE": "YES",
+                                    "TRADING_WATCHDOG_FAILURE_THRESHOLD": "3"}):
+            first = run_once(self.root)
+            second = run_once(self.root)
+            third = run_once(self.root)
+        self.assertEqual(first["grace_remaining"], 2)
+        self.assertFalse(first["halted"])
+        self.assertEqual(second["grace_remaining"], 1)
+        self.assertTrue(third["halted"])
         store = Store(self.root)
         self.assertIsNotNone(store.get("runtime", "halt"))
+        store.close()
+
+    def test_success_resets_reconciliation_failure_streak(self):
+        config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())
+        config["mode"] = "demo"
+        (self.root / "state" / "config.json").write_text(json.dumps(config))
+        save_json(self.root / "state" / "health.json", {"at": utcnow(), "ok": True})
+        state = {"fail": True}
+
+        class Exchange:
+            def __init__(self, _config):
+                pass
+
+            def positions(self):
+                if state["fail"]:
+                    raise ConnectionError("temporary transport failure")
+                return []
+
+            def pending_orders(self):
+                return []
+
+            def algos(self):
+                return []
+
+        with patch("watchdog.OKX", Exchange), patch.dict(
+                os.environ, {"TRADING_WATCHDOG_FAILURE_THRESHOLD": "3"}):
+            self.assertEqual(run_once(self.root)["failures"], 1)
+            state["fail"] = False
+            self.assertTrue(run_once(self.root)["ok"])
+            state["fail"] = True
+            self.assertEqual(run_once(self.root)["failures"], 1)
+            self.assertFalse(run_once(self.root)["halted"])
+            self.assertTrue(run_once(self.root)["halted"])
+
+    def test_dynamic_symbol_refresh_skips_bad_tickers_individually(self):
+        symbols = ["BTC-USDT-SWAP", "ETH-USDT-SWAP"]
+        config = {**self.config, "symbols": symbols, "max_notional_pct": .6,
+                  "max_spread_pct": .001}
+
+        def instrument(symbol):
+            return {"instId": symbol, "state": "live", "ctType": "linear",
+                    "settleCcy": "USDT", "ctValCcy": symbol.split("-")[0],
+                    "ctVal": "0.01", "ctMult": "1", "minSz": "1"}
+
+        class Exchange:
+            def account(self):
+                return {"equity": 1000}
+
+            def instruments(self):
+                return [instrument(symbol) for symbol in symbols]
+
+            def tickers(self):
+                now = str(int(time.time() * 1000))
+                return [{"instId": "BTC-USDT-SWAP", "ts": now, "bidPx": "99.9",
+                         "askPx": "100", "last": "100"},
+                        {"instId": "ETH-USDT-SWAP", "ts": now, "bidPx": "bad",
+                         "askPx": "100", "last": "100"},
+                        {"instId": "UNLISTED-USDT-SWAP"}]
+
+        supervisor = object.__new__(Supervisor)
+        supervisor.exchange = Exchange()
+        supervisor.config = config
+        supervisor.candidate_symbols = tuple(symbols)
+        self.assertEqual(supervisor.refresh_dynamic_symbols(), ["BTC-USDT-SWAP"])
+
+    def test_strategy_registration_is_idempotent(self):
+        store = Store(self.root)
+        first = register(store, "baseline", "stable", "a" * 64, "market-2", "b" * 64, "active")
+        second = register(store, "baseline", "stable", "a" * 64, "market-2", "b" * 64, "active")
+        self.assertEqual(first["registered_at"], second["registered_at"])
+        self.assertEqual(len(store.events("strategy_registered")), 1)
+        with self.assertRaises(ValueError):
+            register(store, "baseline", "stable", "c" * 64, "market-2", "b" * 64, "active")
         store.close()
 
     def test_replay_is_offline_and_idempotent(self):

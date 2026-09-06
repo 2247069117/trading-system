@@ -12,6 +12,59 @@ from executor import Engine
 from okx import OKX
 
 
+def failure_threshold():
+    try:
+        value = int(os.environ.get("TRADING_WATCHDOG_FAILURE_THRESHOLD", "3"))
+    except ValueError as exc:
+        raise ValueError("TRADING_WATCHDOG_FAILURE_THRESHOLD must be an integer") from exc
+    if not 1 <= value <= 10:
+        raise ValueError("TRADING_WATCHDOG_FAILURE_THRESHOLD must be between 1 and 10")
+    return value
+
+
+def record_failure(store, kind, reason, details):
+    previous = store.get("watchdog_failure", kind) or {}
+    record = {"kind": kind, "count": int(previous.get("count", 0)) + 1,
+              "reason": reason, "details": details, "last_failure_at": utcnow()}
+    store.put("watchdog_failure", kind, record)
+    store.event("watchdog_failure", record)
+    return record
+
+
+def clear_failure(store, kind):
+    previous = store.get("watchdog_failure", kind)
+    if not previous or not previous.get("count"):
+        return
+    record = {"kind": kind, "count": 0, "last_success_at": utcnow()}
+    store.put("watchdog_failure", kind, record)
+    store.event("watchdog_recovered", {"kind": kind, "failures": previous["count"]})
+
+
+def transient_failure(store, root, config, kind, code, reason, details):
+    threshold = failure_threshold()
+    record = record_failure(store, kind, reason, details)
+    count = record["count"]
+    alert_details = {**details, "consecutive_failures": count, "failure_threshold": threshold}
+    if count < threshold:
+        emit(store, "warning", code, reason + "; grace period active", alert_details)
+        return {"ok": False, "reason": reason, "failures": count, "threshold": threshold,
+                "grace_remaining": threshold - count, "halted": False}
+
+    emit(store, "critical", code, reason + "; failure threshold reached", alert_details)
+    halted = store.get("runtime", "halt") is not None
+    if not halted:
+        try:
+            with state_lock(root):
+                Engine(store, None, config).halt(reason)
+            halted = True
+        except OSError as exc:
+            # A busy supervisor owns the non-blocking lock. Retry the halt next poll.
+            emit(store, "warning", "watchdog_lock_busy", "watchdog halt deferred",
+                 {"error": str(exc)[:300], "reason": reason})
+    return {"ok": False, "reason": reason, "failures": count, "threshold": threshold,
+            "grace_remaining": 0, "halted": halted}
+
+
 def run_once(root=ROOT):
     config = load_config(root)
     store = Store(root)
@@ -19,24 +72,27 @@ def run_once(root=ROOT):
         health_path = Path(root) / "state" / "health.json"
         health = read_json(health_path) if health_path.exists() else None
         now = time.time()
-        heartbeat_age = None if not health else now - __import__("common").timestamp(health["at"])
+        heartbeat_error = None
+        try:
+            heartbeat_age = None if not health else now - __import__("common").timestamp(health["at"])
+        except (KeyError, TypeError, ValueError) as exc:
+            heartbeat_age = None
+            heartbeat_error = str(exc)[:300]
         max_age = max(60, int(config["poll_seconds"]) * 4)
         if health is None or heartbeat_age is None or heartbeat_age > max_age or health.get("ok") is False:
             reason = "missing heartbeat" if health is None else "stale or failed heartbeat"
-            emit(store, "critical", "supervisor_heartbeat", reason,
-                 {"age_seconds": heartbeat_age, "max_age_seconds": max_age})
-            with state_lock(root):
-                Engine(store, None, config).halt(reason)
-            return {"ok": False, "reason": reason}
+            return transient_failure(store, root, config, "heartbeat", "supervisor_heartbeat", reason,
+                                     {"age_seconds": heartbeat_age, "max_age_seconds": max_age,
+                                      "error": heartbeat_error})
+        clear_failure(store, "heartbeat")
         exchange = OKX(config)
         engine = Engine(store, exchange, config)
         try:
             reconciled = engine.reconcile_account()
         except Exception as exc:
-            emit(store, "critical", "exchange_health", "exchange reconciliation failed", {"error": str(exc)[:300]})
-            with state_lock(root):
-                engine.halt("exchange reconciliation failed")
-            return {"ok": False, "reason": "exchange reconciliation failed"}
+            return transient_failure(store, root, config, "reconciliation", "exchange_health",
+                                     "exchange reconciliation failed", {"error": str(exc)[:300]})
+        clear_failure(store, "reconciliation")
         if not reconciled:
             emit(store, "critical", "orphan_state", "exchange state does not match local execution")
             return {"ok": False, "reason": "orphan_state"}
