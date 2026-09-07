@@ -22,6 +22,20 @@ class PromptProtocolTests(unittest.TestCase):
         self.assertIn("exact `proposal_hash` and `review_id` returned by this review", prompt)
         self.assertIn("write no verdict", prompt)
 
+    def test_verifier_lists_reason_code_contract(self):
+        prompt = (self.scripts / "verifier_prompt.md").read_text(encoding="utf-8")
+        for code in (
+            "evidence_insufficient",
+            "technical_invalid",
+            "risk_unacceptable",
+            "data_unavailable",
+            "timeout",
+            "no_objection",
+        ):
+            self.assertIn(f"`{code}`", prompt)
+        self.assertIn('reason_codes` MUST be exactly `["no_objection"]`', prompt)
+        self.assertIn("never use `no_objection`", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

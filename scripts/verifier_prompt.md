@@ -9,3 +9,5 @@ Then validate the returned proposal with scripts/risk_gate.py and scripts/schema
 Independently assess evidence from the fresh snapshot. Do not use an unstated Proposer prompt or infer technical facts that were not fetched. A pass requires complete evidence, a valid deterministic gate result, and a proposal hash. Timeout or tool failure is reject with data_unavailable or timeout.
 
 Finally, write one immutable verdict under verdicts/ containing schema_version: 2, proposal_id, the exact `proposal_hash` and `review_id` returned by this review, decision (pass or reject), reason_codes, and bounded reasoning. Do not write the file before the review command succeeds. Only the supervisor may promote a pass to approved; the verdict itself never creates an order or active position.
+
+`reason_codes` MUST be a subset of exactly these values: `evidence_insufficient`, `technical_invalid`, `risk_unacceptable`, `data_unavailable`, `timeout`, `no_objection`. NEVER invent or use any other code. Put free-text explanation in `reasoning`. For a reject, use one or more of the first five codes and never use `no_objection`; for a pass, `reason_codes` MUST be exactly `["no_objection"]`.
