@@ -72,12 +72,12 @@ class RuntimeInvariantTests(unittest.TestCase):
 
     def test_settlement_uses_fill_ids_and_direction(self):
         class Exchange:
-            def fills(self, symbol, after=None):
+            def fills(self, symbol, since=None):
                 return [
                     {"clOrdId": "entry", "side": "sell", "fillSz": "2", "fillPx": "100", "fee": "-0.1"},
                     {"clOrdId": "exit", "side": "buy", "fillSz": "2", "fillPx": "90", "fee": "-0.1"},
                 ]
-            def bills(self, symbol, after=None):
+            def bills(self, symbol, since=None):
                 return [{"type": "8", "balChg": "-0.05"}]
         store = Store(self.root)
         engine = Engine(store, Exchange(), self.config)

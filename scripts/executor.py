@@ -219,7 +219,7 @@ class Engine:
         exit_ord_ids.discard(None)
         fill_error = None
         try:
-            fills = self.exchange.fills(symbol, after=int(execution.get("entry_at", execution["created_at"])*1000)-1000)
+            fills = self.exchange.fills(symbol, since=int(execution.get("entry_at", execution["created_at"])*1000)-1000)
         except Exception as exc:
             fills = []
             fill_error = str(exc)
@@ -243,7 +243,7 @@ class Engine:
                 exit_notional += qty * price
         funding = 0.0
         try:
-            for bill in self.exchange.bills(symbol, after=int(execution.get("entry_at", execution["created_at"])*1000)-1000):
+            for bill in self.exchange.bills(symbol, since=int(execution.get("entry_at", execution["created_at"])*1000)-1000):
                 if str(bill.get("type")) == "8":
                     funding += float(bill.get("balChg") or 0)
         except Exception as exc:

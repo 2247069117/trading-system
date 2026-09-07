@@ -108,20 +108,23 @@ class OKX:
     def positions(self):
         return [r for r in self.request("GET", "/api/v5/account/positions", {"instType": "SWAP"}, private=True) if float(r["pos"]) != 0]
 
-    def fills(self, symbol=None, after=None):
+    def fills(self, symbol=None, since=None):
         params = {"instType": "SWAP", "limit": "100"}
         if symbol:
             params["instId"] = symbol
-        if after:
-            params["after"] = str(after)
+        if since:
+            # OKX `after` returns records OLDER than ts (paging into the past).
+            # For "records newer than ts" the correct parameter is `before`.
+            params["before"] = str(since)
         return self.request("GET", "/api/v5/trade/fills", params, private=True)
 
-    def bills(self, symbol=None, after=None):
+    def bills(self, symbol=None, since=None):
         params = {"instType": "SWAP", "ccy": "USDT", "limit": "100"}
         if symbol:
             params["instId"] = symbol
-        if after:
-            params["after"] = str(after)
+        if since:
+            # Same pagination convention as fills: `before` = newer than ts.
+            params["before"] = str(since)
         return self.request("GET", "/api/v5/account/bills", params, private=True)
 
     def pending_orders(self):
