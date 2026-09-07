@@ -33,6 +33,15 @@ class Supervisor:
         self.store.put("snapshot", value["snapshot_id"], value, immutable=True)
         return value
 
+    @staticmethod
+    def _cooldown_source(record):
+        """Return whether a proposal represents a real submitted signal for cooldown."""
+        if record.get("state") in ("pending", "preparing", "reviewing", "approved"):
+            return True
+        # A final Verifier verdict represents a reviewed signal. Technical failures
+        # before a verdict, including review timeouts, do not consume cooldown.
+        return "verdict" in record
+
     def refresh_dynamic_symbols(self):
         """Remove instruments whose minimum order exceeds the current notional cap."""
         configured = set(self.candidate_symbols)
@@ -113,9 +122,13 @@ class Supervisor:
         if self.engine.active() or self.store.get("runtime", "halt"):
             record.update(state="rejected", rejection="active_execution_or_halt")
         for previous in self.store.all("proposal"):
+            if not self._cooldown_source(previous):
+                continue
             old = previous["proposal"]
             if (time.time()-previous["submitted_at"] < self.config["cooldown_seconds"]
                     and old["symbol"] == proposal["symbol"] and old["direction"] == proposal["direction"]):
+                # A cooldown rejection never entered the review lifecycle and must
+                # not become the source of another cooldown window.
                 record.update(state="rejected", rejection="symbol_direction_cooldown")
         self.store.put("proposal", pid, record, immutable=True)
         return record

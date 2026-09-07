@@ -72,12 +72,12 @@ class RuntimeInvariantTests(unittest.TestCase):
 
     def test_settlement_uses_fill_ids_and_direction(self):
         class Exchange:
-            def fills(self, symbol, since=None):
+            def fills(self, symbol, after=None):
                 return [
                     {"clOrdId": "entry", "side": "sell", "fillSz": "2", "fillPx": "100", "fee": "-0.1"},
                     {"clOrdId": "exit", "side": "buy", "fillSz": "2", "fillPx": "90", "fee": "-0.1"},
                 ]
-            def bills(self, symbol, since=None):
+            def bills(self, symbol, after=None):
                 return [{"type": "8", "balChg": "-0.05"}]
         store = Store(self.root)
         engine = Engine(store, Exchange(), self.config)
@@ -180,6 +180,86 @@ class RuntimeInvariantTests(unittest.TestCase):
         supervisor.config = config
         supervisor.candidate_symbols = tuple(symbols)
         self.assertEqual(supervisor.refresh_dynamic_symbols(), ["BTC-USDT-SWAP"])
+
+    def test_submit_gate_rejection_does_not_trigger_cooldown(self):
+        class MemoryStore:
+            def __init__(self):
+                self.records = []
+                self.snapshots = {"b" * 32: {"price": 100.0}}
+
+            def get(self, kind, key):
+                if kind == "snapshot":
+                    return self.snapshots.get(key)
+                return None
+
+            def all(self, kind):
+                return list(self.records) if kind == "proposal" else []
+
+            def put(self, kind, key, value, immutable=False):
+                if kind == "proposal":
+                    self.records.append(value)
+
+        store = MemoryStore()
+        supervisor = object.__new__(Supervisor)
+        supervisor.store = store
+        supervisor.config = {**self.config, "cooldown_seconds": 1800,
+                             "strategy_version": "stable", "feature_version": "market-2"}
+        supervisor.engine = type("EngineStub", (), {"active": lambda self: False})()
+        rejected = dict(self.proposal)
+        accepted = dict(self.proposal, proposal_id="c" * 32)
+        with patch("supervisor.evaluate", side_effect=[
+                {"ok": False, "errors": ["stale_snapshot"], "calculated_rr": 2.5},
+                {"ok": True, "errors": [], "calculated_rr": 2.5},
+        ]):
+            first = supervisor.submit(rejected)
+            second = supervisor.submit(accepted)
+        self.assertEqual(first["state"], "rejected")
+        self.assertEqual(second["state"], "pending")
+
+    def test_technical_rejections_cannot_become_cooldown_sources(self):
+        self.assertFalse(Supervisor._cooldown_source({
+            "state": "rejected", "rejection": "symbol_direction_cooldown",
+        }))
+        self.assertFalse(Supervisor._cooldown_source({
+            "state": "rejected", "rejection": "stale_snapshot",
+        }))
+        self.assertFalse(Supervisor._cooldown_source({
+            "state": "rejected", "rejection": "review_timeout", "review_id": "c" * 32,
+        }))
+        self.assertTrue(Supervisor._cooldown_source({"state": "rejected", "verdict": {}}))
+
+    def test_cooldown_rejection_does_not_extend_the_window(self):
+        class MemoryStore:
+            def __init__(self):
+                self.records = []
+                self.snapshot = {"price": 100.0}
+
+            def get(self, kind, key):
+                return self.snapshot if kind == "snapshot" else None
+
+            def all(self, kind):
+                return list(self.records) if kind == "proposal" else []
+
+            def put(self, kind, key, value, immutable=False):
+                if kind == "proposal":
+                    self.records.append(value)
+
+        supervisor = object.__new__(Supervisor)
+        supervisor.store = MemoryStore()
+        supervisor.config = {**self.config, "cooldown_seconds": 1800,
+                             "strategy_version": "stable", "feature_version": "market-2"}
+        supervisor.engine = type("EngineStub", (), {"active": lambda self: False})()
+        gate = {"ok": True, "errors": [], "calculated_rr": 2.5}
+        with patch("supervisor.evaluate", return_value=gate):
+            with patch("supervisor.time.time", return_value=1000):
+                first = supervisor.submit(dict(self.proposal))
+            with patch("supervisor.time.time", return_value=1500):
+                second = supervisor.submit(dict(self.proposal, proposal_id="c" * 32))
+            with patch("supervisor.time.time", return_value=2801):
+                third = supervisor.submit(dict(self.proposal, proposal_id="d" * 32))
+        self.assertEqual(first["state"], "pending")
+        self.assertEqual(second["rejection"], "symbol_direction_cooldown")
+        self.assertEqual(third["state"], "pending")
 
     def test_strategy_registration_is_idempotent(self):
         store = Store(self.root)

@@ -14,6 +14,17 @@ class PromptProtocolTests(unittest.TestCase):
         self.assertIn("never invent an ID, reuse an older snapshot", prompt)
         self.assertIn("including no `*_skipped.json` diagnostics", prompt)
 
+    def test_proposer_lists_net_rr_formula_and_thresholds(self):
+        prompt = (self.scripts / "proposer_prompt.md").read_text(encoding="utf-8")
+        self.assertIn("risk = s*(entry-stop_loss)", prompt)
+        self.assertIn("reward = s*(tp1-entry)", prompt)
+        self.assertIn("cost = entry*(2*taker_fee_pct+funding_reserve_pct)", prompt)
+        self.assertIn("rr = (reward-cost)/(risk+cost)", prompt)
+        self.assertIn("strong >= 2.0", prompt)
+        self.assertIn("medium >= 2.5", prompt)
+        self.assertIn("weak >= 3.0", prompt)
+        self.assertIn("Always calculate R:R to **tp1**; NEVER use tp2", prompt)
+
     def test_verifier_opens_review_before_writing_a_verdict(self):
         prompt = (self.scripts / "verifier_prompt.md").read_text(encoding="utf-8")
         review = prompt.index("python scripts/supervisor.py review <proposal_id>")
