@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 from alert import emit
-from common import ROOT, Store, load_config, read_json, utcnow
+from common import ROOT, StateLockBusy, Store, load_config, read_json, state_lock, utcnow
 from executor import Engine
 from okx import OKX
 
@@ -83,14 +83,21 @@ def run_once(root=ROOT):
             heartbeat_error = str(exc)[:300]
         base_max_age = max(60, int(config["poll_seconds"]) * 4)
         max_age = base_max_age * (2 if active else 1)
+        heartbeat_failure = None
         if health is None or heartbeat_age is None or heartbeat_age > max_age or health.get("ok") is False:
             reason = "missing heartbeat" if health is None else "stale or failed heartbeat"
-            return transient_failure(store, root, config, "heartbeat", "supervisor_heartbeat", reason,
-                                     {"age_seconds": heartbeat_age, "max_age_seconds": max_age,
-                                      "base_max_age_seconds": base_max_age,
-                                      "active_execution": active["id"] if active else None,
-                                      "error": heartbeat_error})
-        clear_failure(store, "heartbeat")
+            heartbeat_failure = transient_failure(
+                store, root, config, "heartbeat", "supervisor_heartbeat", reason,
+                {"age_seconds": heartbeat_age, "max_age_seconds": max_age,
+                 "base_max_age_seconds": base_max_age,
+                 "active_execution": active["id"] if active else None,
+                 "error": heartbeat_error})
+            # An active exchange position still needs an independent protection
+            # check when the supervisor heartbeat is stale or missing.
+            if not active:
+                return heartbeat_failure
+        else:
+            clear_failure(store, "heartbeat")
         exchange = OKX(config)
         engine = Engine(store, exchange, config)
         try:
@@ -103,11 +110,50 @@ def run_once(root=ROOT):
             emit(store, "critical", "orphan_state", "exchange state does not match local execution")
             return {"ok": False, "reason": "orphan_state"}
         active = engine.active()
+        protection = None
+        if active:
+            size = engine._position(active)
+            if size and not engine.stop_is_verified(active, size):
+                try:
+                    # Serialize with the supervisor, then re-read both local and
+                    # exchange state so an in-flight stop attachment wins the race.
+                    with state_lock(root):
+                        action = engine.close_unprotected()
+                except StateLockBusy:
+                    emit(store, "warning", "watchdog_protection_lock_busy",
+                         "unprotected-position check deferred while supervisor owns runtime lock",
+                         {"execution_id": active["id"], "quantity": str(size)})
+                    return {"ok": False, "reason": "protection_check_deferred",
+                            "active": active["id"],
+                            "halted": store.get("runtime", "halt") is not None}
+                except Exception as exc:
+                    emit(store, "critical", "unprotected_close_failed",
+                         "protective close failed or has an unknown exchange result",
+                         {"execution_id": active["id"], "error": str(exc)[:300]})
+                    return {"ok": False, "reason": "unprotected_close_failed",
+                            "active": active["id"], "halted": True,
+                            "error": str(exc)[:300]}
+                if action["state"] in ("protected", "flat"):
+                    # The supervisor completed protection (or the position closed)
+                    # before the watchdog acquired the lock. Do not act on the
+                    # stale first observation.
+                    protection = action["state"]
+                else:
+                    emit(store, "critical", "unprotected_position",
+                         "active position has no verified native stop",
+                         {"execution_id": active["id"], "quantity": str(size),
+                          "action": action["state"]})
+                    return {"ok": False, "reason": "unprotected_position",
+                            "active": active["id"], "halted": True,
+                            "action": action["state"]}
         if active and active.get("mode") != config["mode"]:
             emit(store, "critical", "mode_mismatch", "execution mode differs from policy")
             engine.halt("execution mode differs from policy")
             return {"ok": False, "reason": "mode_mismatch"}
-        return {"ok": True, "heartbeat_age": heartbeat_age, "active": active["id"] if active else None,
+        if heartbeat_failure:
+            return heartbeat_failure
+        return {"ok": True, "heartbeat_age": heartbeat_age,
+                "active": active["id"] if active else None, "protection": protection,
                 "halt": store.get("runtime", "halt")}
     finally:
         store.close()

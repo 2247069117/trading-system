@@ -3,18 +3,25 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import math
-from collections import defaultdict
 from pathlib import Path
 
-from common import ROOT, Store, canonical, digest, load_config, save_json, state_lock, utcnow
+from common import ROOT, Store, canonical, digest, load_config, save_json, utcnow
 
 STATUSES = {"shadow", "canary", "active", "retired"}
+EVIDENCE_MODEL_VERSION = "execution-model-2"
 
 
 def strategy_key(strategy_id, version):
     return f"{strategy_id}:{version}"
+
+
+def strategy_identity(strategy):
+    """Content identity for evidence produced by one registered strategy."""
+    return digest({field: strategy[field] for field in (
+        "schema_version", "strategy_id", "version", "prompt_hash",
+        "feature_version", "policy_hash",
+    )})
 
 
 def register(store, strategy_id, version, prompt_hash, feature_version, policy_hash, status="shadow"):
@@ -28,8 +35,7 @@ def register(store, strategy_id, version, prompt_hash, feature_version, policy_h
              "prompt_hash": prompt_hash, "feature_version": feature_version,
              "policy_hash": policy_hash, "registered_at": utcnow()}
     if existing:
-        # registered_at 是注册时间戳，每次调用都重新生成；不可变比较必须排除它，
-        # 否则同一策略的第二次 register 必因时间戳漂移被判为"内容不同"而抛异常。
+        # registered_at changes on each call and is not part of the immutable identity.
         immutable_mismatch = any(existing.get(field) != value[field]
                                  for field in ("schema_version", "strategy_id", "version",
                                                "prompt_hash", "feature_version", "policy_hash"))
@@ -78,25 +84,42 @@ def _stats(items):
             "drawdown_ratio": max_drawdown/max(1.0, gross_profit) if pnls else 0.0}
 
 
+def _strategy_evidence(store, strategy_id, version, expected_hash):
+    candidates = [item for item in store.all("shadow_result")
+                  if item.get("strategy_id") == strategy_id
+                  and item.get("strategy_version") == version]
+    items = [item for item in candidates
+             if item.get("strategy_hash") == expected_hash
+             and item.get("simulation_version") == EVIDENCE_MODEL_VERSION]
+    return sorted(items, key=lambda item: item.get("shadow_id", "")), len(candidates) - len(items)
+
+
 def score(store, strategy_hash=None, strategy_id=None, version=None, min_samples=50,
           min_profit_factor=1.2, max_drawdown_ratio=0.50):
-    items = store.all("shadow_result")
-    if strategy_hash:
-        items = [item for item in items if item.get("strategy_hash") == strategy_hash]
-    if strategy_id:
-        items = [item for item in items if item.get("strategy_id") == strategy_id]
-    if version:
-        items = [item for item in items if item.get("strategy_version") == version]
+    if not strategy_id or not version:
+        raise ValueError("score requires a registered strategy_id and version")
+    strategy = store.get("strategy", strategy_key(strategy_id, version))
+    if not strategy:
+        raise ValueError("strategy version is not registered")
+    expected_hash = strategy_identity(strategy)
+    if strategy_hash and strategy_hash != expected_hash:
+        raise ValueError("strategy hash does not match registered identity")
+    items, rejected_results = _strategy_evidence(store, strategy_id, version, expected_hash)
     stats = _stats(items)
     pf_ok = ((stats["profit_factor"] is not None and stats["profit_factor"] >= min_profit_factor)
              or stats["all_wins"])
     gate = {"sample_size_ok": stats["trades"] >= min_samples,
             "profit_factor_ok": pf_ok, "net_pnl_ok": stats["net_pnl"] > 0,
             "drawdown_ok": stats["drawdown_ratio"] <= max_drawdown_ratio}
-    return {"schema_version": 2, "generated_at": utcnow(), "strategy_hash": strategy_hash,
-            "strategy_id": strategy_id, "version": version, "stats": stats, "gate": gate,
-            "eligible": all(gate.values()), "policy_change_required": True,
-            "disclaimer": "Advisory challenger score only; it cannot change live policy."}
+    report = {"schema_version": 2, "generated_at": utcnow(), "strategy_hash": expected_hash,
+              "strategy_id": strategy_id, "version": version, "stats": stats, "gate": gate,
+              "eligible": all(gate.values()), "rejected_results": rejected_results,
+              "evidence_digest": digest(items),
+              "policy_change_required": True,
+              "disclaimer": "Advisory challenger score only; it cannot change live policy."}
+    report["score_id"] = digest(report)
+    store.put("strategy_score", report["score_id"], report, immutable=True)
+    return report
 
 
 def promote(store, strategy_id, version, target, score_report, operator):
@@ -110,6 +133,15 @@ def promote(store, strategy_id, version, target, score_report, operator):
         raise ValueError("strategy version is not registered")
     if score_report.get("strategy_id") != strategy_id or score_report.get("version") != version:
         raise ValueError("score does not match strategy")
+    if score_report.get("strategy_hash") != strategy_identity(strategy):
+        raise ValueError("score does not match registered strategy identity")
+    if store.get("strategy_score", score_report.get("score_id")) != score_report:
+        raise ValueError("score report is not an immutable locally generated result")
+    items, rejected_results = _strategy_evidence(
+        store, strategy_id, version, strategy_identity(strategy))
+    if (score_report.get("evidence_digest") != digest(items)
+            or score_report.get("rejected_results") != rejected_results):
+        raise ValueError("score report is stale; regenerate it from current evidence")
     if not score_report.get("eligible"):
         raise ValueError("challenger gate has not passed")
     if target == "active":

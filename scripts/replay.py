@@ -3,20 +3,17 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import math
-import time
 from collections import defaultdict
 
-from common import ROOT, Store, canonical, digest, save_json, timestamp, utcnow
+from common import ROOT, Store, canonical, digest, load_config, save_json, timestamp, utcnow
 from market import signal
+from risk_gate import estimated_trade_cost
+from strategy_registry import EVIDENCE_MODEL_VERSION, strategy_identity, strategy_key
 
 
-def _strategy_hash(strategy_version, feature_version):
-    return hashlib.sha256((strategy_version + ":" + feature_version).encode()).hexdigest()
-
-
-def _candidate(snapshot, direction, condition, strategy_id, strategy_version, feature_version):
+def _candidate(snapshot, direction, condition, strategy_id, strategy_version,
+               feature_version, strategy_hash):
     evidence = signal(snapshot, direction, condition)
     if evidence["strength"] in ("none", "weak"):
         return None
@@ -32,31 +29,138 @@ def _candidate(snapshot, direction, condition, strategy_id, strategy_version, fe
             "signal_strength": evidence["strength"], "entry": entry, "stop": stop,
             "tp1": tp1, "tp2": tp2, "created_at": snapshot["created_at"],
             "snapshot_id": snapshot["snapshot_id"], "strategy_id": strategy_id, "strategy_version": strategy_version,
-            "feature_version": feature_version, "strategy_hash": _strategy_hash(strategy_version, feature_version)}
+            "feature_version": feature_version, "strategy_hash": strategy_hash,
+            "simulation_version": EVIDENCE_MODEL_VERSION}
 
 
-def _simulate(candidate, future, fee_fraction=0.0012):
-    sign = 1 if candidate["direction"] == "long" else -1
-    entry, stop, tp1 = candidate["entry"], candidate["stop"], candidate["tp1"]
-    exit_price, reason = None, "horizon"
-    for point in future:
+def _simulation_config(config=None):
+    return {"taker_fee_pct": .0006, "funding_reserve_pct": .002,
+            "slippage_pct": .002, "reduce_at_hours": 24,
+            "close_at_hours": 48, "emergency_move_pct": .03, **(config or {})}
+
+
+def _new_simulation(candidate):
+    opened_at = timestamp(candidate["created_at"])
+    return {"remaining": 1.0, "tp1_done": False, "time_reduced": False,
+            "exits": [], "samples": [], "opened_at": opened_at,
+            "last_observation_at": opened_at, "last_candle_close_at": opened_at,
+            "closed": False}
+
+
+def _observations(point, state):
+    point_at = timestamp(point["created_at"]) if point.get("created_at") else state["last_observation_at"] + 1
+    observations = []
+    for row in point.get("candles_1h", []):
+        open_at = int(row[0]) / 1000
+        close_at = open_at + 3600
+        # Exclude the entry candle because part of its high/low predates entry.
+        if (open_at >= state["opened_at"]
+                and state["last_candle_close_at"] < close_at <= point_at):
+            observations.append({"at": close_at, "high": float(row[2]),
+                                 "low": float(row[3]), "price": float(row[4]),
+                                 "source": "1h_candle"})
+    if observations:
+        state["last_candle_close_at"] = max(item["at"] for item in observations)
+    if point_at > state["last_observation_at"]:
         price = float(point["price"])
-        if sign < 0 and price >= stop or sign > 0 and price <= stop:
-            exit_price, reason = stop, "sl"
+        observations.append({"at": point_at, "high": price, "low": price,
+                             "price": price, "source": "snapshot"})
+    state["last_observation_at"] = max(state["last_observation_at"], point_at)
+    return sorted(observations, key=lambda item: (item["at"], item["source"] == "snapshot"))
+
+
+def _add_exit(state, quantity, price, reason, at):
+    quantity = min(state["remaining"], quantity)
+    if quantity <= 0:
+        return
+    state["exits"].append({"quantity": quantity, "price": float(price),
+                           "reason": reason, "at": at})
+    state["remaining"] -= quantity
+    if state["remaining"] <= 1e-12:
+        state["remaining"] = 0.0
+        state["closed"] = True
+
+
+def _advance_simulation(candidate, state, point, config=None):
+    config = _simulation_config(config)
+    sign = 1 if candidate["direction"] == "long" else -1
+    entry, stop = float(candidate["entry"]), float(candidate["stop"])
+    tp1, tp2 = float(candidate["tp1"]), float(candidate["tp2"])
+    for observation in _observations(point, state):
+        if state["closed"]:
             break
-        if sign > 0 and price >= tp1 or sign < 0 and price <= tp1:
-            exit_price, reason = tp1, "tp1"
-            break
-    if exit_price is None:
-        exit_price = float(future[-1]["price"]) if future else entry
-    gross = sign * (exit_price - entry)
-    costs = (entry + exit_price) * fee_fraction
+        held = observation["at"] - state["opened_at"]
+        price, high, low = observation["price"], observation["high"], observation["low"]
+        samples = [sample for sample in state["samples"] if observation["at"] - sample[0] <= 60]
+        emergency = any(sign * (price - sample[1]) / sample[1]
+                        <= -config["emergency_move_pct"] for sample in samples)
+        state["samples"] = samples + [[observation["at"], price]]
+        hit_stop = low <= stop if sign > 0 else high >= stop
+        if hit_stop or emergency:
+            _add_exit(state, state["remaining"], stop if hit_stop else price,
+                      "stop_loss" if hit_stop else "emergency", observation["at"])
+            continue
+        if held >= config["close_at_hours"] * 3600:
+            _add_exit(state, state["remaining"], price, "time_close", observation["at"])
+            continue
+        hit_tp2 = high >= tp2 if sign > 0 else low <= tp2
+        if hit_tp2:
+            if not state["tp1_done"]:
+                _add_exit(state, max(0.0, state["remaining"] - .5), tp1,
+                          "tp1", observation["at"])
+                state["tp1_done"] = True
+            _add_exit(state, state["remaining"], tp2, "tp2", observation["at"])
+            continue
+        hit_tp1 = high >= tp1 if sign > 0 else low <= tp1
+        if hit_tp1 and not state["tp1_done"]:
+            _add_exit(state, max(0.0, state["remaining"] - .5), tp1,
+                      "tp1", observation["at"])
+            state["tp1_done"] = True
+        elif (not state["tp1_done"] and not state["time_reduced"]
+              and held >= config["reduce_at_hours"] * 3600):
+            _add_exit(state, max(0.0, state["remaining"] - .5), price,
+                      "time_reduce", observation["at"])
+            state["time_reduced"] = True
+    return state
+
+
+def _simulation_result(candidate, state, config=None, horizon_points=0):
+    config = _simulation_config(config)
+    entry = float(candidate["entry"])
+    sign = 1 if candidate["direction"] == "long" else -1
+    gross = sum(sign * (leg["price"] - entry) * leg["quantity"] for leg in state["exits"])
+    exit_notional = sum(leg["price"] * leg["quantity"] for leg in state["exits"])
+    costs = estimated_trade_cost(entry, exit_notional, config)
+    last = state["exits"][-1]
     return {"net_pnl": gross - costs, "gross_pnl": gross, "costs": costs,
-            "exit_reason": reason, "exit_price": exit_price,
-            "horizon_points": len(future)}
+            "exit_reason": last["reason"], "exit_price": last["price"],
+            "exit_legs": list(state["exits"]), "horizon_points": horizon_points}
 
 
-def replay(store, strategy_id="baseline", strategy_version="challenger-1", feature_version="market-2", horizon=16):
+def _simulate(candidate, future, config=None):
+    state = _new_simulation(candidate)
+    for point in future:
+        _advance_simulation(candidate, state, point, config)
+        if state["closed"]:
+            break
+    if not state["closed"]:
+        price = float(future[-1]["price"]) if future else float(candidate["entry"])
+        _add_exit(state, state["remaining"], price, "horizon", state["last_observation_at"])
+    return _simulation_result(candidate, state, config, len(future))
+
+
+def replay(store, strategy_id="baseline", strategy_version="challenger-1",
+           feature_version="market-2", horizon=16, config=None):
+    if config is None:
+        raise ValueError("replay requires the registered strategy policy configuration")
+    strategy = store.get("strategy", strategy_key(strategy_id, strategy_version))
+    if not strategy:
+        raise ValueError("replay strategy version is not registered")
+    if strategy["feature_version"] != feature_version:
+        raise ValueError("replay feature version does not match registered strategy")
+    if strategy["policy_hash"] != digest(config):
+        raise ValueError("replay configuration does not match registered strategy policy")
+    strategy_hash = strategy_identity(strategy)
     snapshots = sorted(store.all("snapshot"), key=lambda item: timestamp(item["created_at"]))
     by_symbol = defaultdict(list)
     for item in snapshots:
@@ -69,16 +173,20 @@ def replay(store, strategy_id="baseline", strategy_version="challenger-1", featu
                 continue
             for direction in ("long", "short"):
                 for condition in "ABC":
-                    candidate = _candidate(current, direction, condition, strategy_id, strategy_version, feature_version)
+                    candidate = _candidate(current, direction, condition, strategy_id,
+                                           strategy_version, feature_version, strategy_hash)
                     if not candidate:
                         continue
-                    result = _simulate(candidate, future)
-                    record = {"schema_version": 2, "shadow_id": digest({"snapshot_id": candidate["snapshot_id"], "direction": direction, "condition": condition, "strategy_hash": candidate["strategy_hash"]})[:32],
+                    result = _simulate(candidate, future, config)
+                    record = {"schema_version": 2, "shadow_id": digest({"snapshot_id": candidate["snapshot_id"], "direction": direction, "condition": condition, "strategy_hash": candidate["strategy_hash"], "simulation_version": EVIDENCE_MODEL_VERSION})[:32],
                               **candidate, **result, "generated_at": utcnow(), "source": "offline_replay"}
                     if not store.get("shadow_result", record["shadow_id"]):
                         store.put("shadow_result", record["shadow_id"], record, immutable=True)
                     results.append(record)
-    store.event("replay", {"strategy_version": strategy_version, "feature_version": feature_version,
+    store.event("replay", {"strategy_id": strategy_id, "strategy_version": strategy_version,
+                            "strategy_hash": strategy_hash,
+                            "simulation_version": EVIDENCE_MODEL_VERSION,
+                            "feature_version": feature_version,
                             "snapshots": len(snapshots), "shadow_results": len(results)})
     return results
 
@@ -95,9 +203,13 @@ if __name__ == "__main__":
         raise SystemExit("horizon must be between 1 and 168")
     store = Store(ROOT)
     try:
-        results = replay(store, args.strategy_id, args.strategy_version, args.feature_version, args.horizon)
+        results = replay(store, args.strategy_id, args.strategy_version, args.feature_version,
+                         args.horizon, load_config())
         report = {"schema_version": 2, "generated_at": utcnow(), "strategy_id": args.strategy_id, "strategy_version": args.strategy_version,
-                  "feature_version": args.feature_version, "shadow_trades": len(results),
+                  "feature_version": args.feature_version,
+                  "strategy_hash": strategy_identity(store.get("strategy", strategy_key(args.strategy_id, args.strategy_version))),
+                  "simulation_version": EVIDENCE_MODEL_VERSION,
+                  "shadow_trades": len(results),
                   "policy_change_required": True,
                   "disclaimer": "Offline replay only; no orders, live state or policy are changed."}
         save_json(args.output, report)

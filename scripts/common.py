@@ -153,6 +153,11 @@ class Store:
 
 def load_config(root=ROOT):
     config = read_json(Path(root) / "state" / "config.json")
+    mode_override = os.environ.get("TRADING_MODE")
+    if mode_override:
+        if mode_override not in ("demo", "live"):
+            raise ValueError("TRADING_MODE must be demo or live")
+        config["mode"] = mode_override
     if config["version"] != 2 or config["mode"] not in ("demo", "live"):
         raise ValueError("version 2 config and explicit demo/live mode required")
     for key in ("max_risk_pct", "max_margin_pct", "max_notional_pct", "daily_drawdown_pct",

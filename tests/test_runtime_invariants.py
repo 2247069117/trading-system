@@ -9,13 +9,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
-from common import Store, digest, read_json, save_json, state_lock, utcnow
+from common import Store, digest, load_config, read_json, save_json, state_lock, utcnow
 from risk_gate import evaluate
 from executor import Engine
+from okx import ExchangeError
 from analytics import summarize
 from watchdog import run_once
-from replay import replay
-from strategy_registry import register, score, promote
+from replay import _simulate, replay
+from strategy_registry import (EVIDENCE_MODEL_VERSION, promote, register, score,
+                               strategy_identity)
 from canary import tick as canary_tick
 from supervisor import Heartbeat, Supervisor
 
@@ -89,6 +91,118 @@ class RuntimeInvariantTests(unittest.TestCase):
         self.assertAlmostEqual(result["gross_pnl"], 20.0)
         self.assertAlmostEqual(result["net_pnl"], 19.75)
         self.assertEqual(result["settlement_status"], "complete")
+        store.close()
+
+    def test_live_mode_requires_explicit_deployment_environment(self):
+        config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())
+        config["mode"] = "demo"
+        (self.root / "state" / "config.json").write_text(json.dumps(config))
+        with patch.dict(os.environ, {"TRADING_MODE": "live", "TRADING_ENABLE_LIVE": "YES"}):
+            self.assertEqual(load_config(self.root)["mode"], "live")
+
+    def test_invalid_deployment_mode_is_rejected(self):
+        config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())
+        (self.root / "state" / "config.json").write_text(json.dumps(config))
+        with patch.dict(os.environ, {"TRADING_MODE": "paper"}):
+            with self.assertRaisesRegex(ValueError, "TRADING_MODE must be demo or live"):
+                load_config(self.root)
+
+    def test_settlement_uses_registered_strategy_identity(self):
+        class Exchange:
+            def fills(self, symbol, since=None):
+                return [
+                    {"clOrdId": "entry", "side": "buy", "fillSz": "1",
+                     "fillPx": "100", "fee": "-0.1"},
+                    {"clOrdId": "exit", "side": "sell", "fillSz": "1",
+                     "fillPx": "110", "fee": "-0.1"},
+                ]
+
+            def bills(self, symbol, since=None):
+                return []
+
+        store = Store(self.root)
+        strategy = register(store, "baseline", "stable", "a" * 64,
+                            "market-2", "b" * 64, "active")
+        proposal = {**self.proposal, "strategy_version": "stable"}
+        execution = {"id": "c" * 32, "proposal_id": proposal["proposal_id"],
+                     "proposal": proposal, "entry_id": "entry", "stop_id": "stop",
+                     "orders": [{"client_id": "exit"}], "created_at": 1,
+                     "entry_at": 1, "entry_price": 100, "account_equity": 100}
+        config = {**self.config, "strategy_id": "baseline"}
+        result = Engine(store, Exchange(), config)._settle(execution)
+        self.assertEqual(result["strategy_hash"], strategy_identity(strategy))
+        self.assertEqual(result["strategy_id"], "baseline")
+        self.assertEqual(result["strategy_version"], "stable")
+        store.close()
+
+    def test_settlement_does_not_commit_entry_only_fills(self):
+        class Exchange:
+            def fills(self, symbol, since=None):
+                return [{"clOrdId": "entry", "side": "buy", "fillSz": "2",
+                         "fillPx": "100", "fee": "-0.1"}]
+
+            def bills(self, symbol, since=None):
+                return []
+
+        store = Store(self.root)
+        engine = Engine(store, Exchange(), self.config)
+        execution = {"id": "c" * 32, "proposal_id": self.proposal["proposal_id"],
+                     "proposal": self.proposal, "entry_id": "entry", "stop_id": "stop",
+                     "orders": [{"client_id": "exit"}], "created_at": 1,
+                     "entry_at": 1, "entry_price": 100, "account_equity": 100}
+        result = engine._settle(execution)
+        self.assertEqual(result["settlement_status"], "pending_exit_fills")
+        self.assertIsNone(store.get("trade_result", self.proposal["proposal_id"]))
+        store.close()
+
+    def test_pending_settlement_commits_complete_result_once(self):
+        class Exchange:
+            def fills(self, symbol, since=None):
+                return [
+                    {"clOrdId": "entry", "side": "buy", "fillSz": "1",
+                     "fillPx": "100", "fee": "-0.1"},
+                    {"clOrdId": "exit", "side": "sell", "fillSz": "1",
+                     "fillPx": "110", "fee": "-0.1"},
+                ]
+
+            def bills(self, symbol, since=None):
+                return []
+
+        store = Store(self.root)
+        execution = {"id": "c" * 32, "proposal_id": self.proposal["proposal_id"],
+                     "proposal": self.proposal, "state": "closed", "entry_id": "entry",
+                     "stop_id": "stop", "orders": [{"client_id": "exit"}],
+                     "created_at": 1, "entry_at": 1, "entry_price": 100,
+                     "account_equity": 100}
+        store.put("execution", execution["id"], execution)
+        results = Engine(store, Exchange(), self.config).settle_pending()
+        self.assertEqual(results[0]["settlement_status"], "complete")
+        self.assertIsNotNone(store.get("trade_result", self.proposal["proposal_id"]))
+        self.assertEqual(store.get("execution", execution["id"])["settlement"]["settlement_status"],
+                         "complete")
+        store.close()
+
+    def test_settlement_rejects_exit_quantity_above_entry(self):
+        class Exchange:
+            def fills(self, symbol, since=None):
+                return [
+                    {"clOrdId": "entry", "side": "buy", "fillSz": "1",
+                     "fillPx": "100", "fee": "-0.1"},
+                    {"clOrdId": "exit", "side": "sell", "fillSz": "2",
+                     "fillPx": "110", "fee": "-0.1"},
+                ]
+
+            def bills(self, symbol, since=None):
+                return []
+
+        store = Store(self.root)
+        execution = {"id": "c" * 32, "proposal_id": self.proposal["proposal_id"],
+                     "proposal": self.proposal, "entry_id": "entry", "stop_id": "stop",
+                     "orders": [{"client_id": "exit"}], "created_at": 1,
+                     "entry_at": 1, "entry_price": 100, "account_equity": 100}
+        result = Engine(store, Exchange(), self.config)._settle(execution)
+        self.assertEqual(result["settlement_status"], "exit_quantity_mismatch")
+        self.assertIsNone(store.get("trade_result", self.proposal["proposal_id"]))
         store.close()
 
     def test_analytics_is_advisory_only(self):
@@ -177,6 +291,237 @@ class RuntimeInvariantTests(unittest.TestCase):
             result = run_once(self.root)
         self.assertTrue(result["halted"])
         self.assertEqual(result["failures"], 1)
+
+    def test_watchdog_closes_position_when_exchange_stop_is_missing(self):
+        config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())
+        config["mode"] = "demo"
+        (self.root / "state" / "config.json").write_text(json.dumps(config))
+        save_json(self.root / "state" / "health.json", {"at": utcnow(), "ok": True})
+        store = Store(self.root)
+        store.put("execution", "active", {
+            "id": "active", "state": "active", "mode": "demo", "entry_id": "entry",
+            "stop_id": "stop", "orders": [], "protected": True,
+            "plan": {"stop_price": "90"},
+            "proposal": {"symbol": "BTC-USDT-SWAP", "direction": "long"},
+        })
+        store.close()
+        placed = []
+
+        class Exchange:
+            def __init__(self, _config):
+                pass
+
+            def positions(self):
+                return [{"instId": "BTC-USDT-SWAP", "pos": "2",
+                         "mgnMode": "isolated", "posSide": "net"}]
+
+            def pending_orders(self):
+                return []
+
+            def algos(self, symbol=None):
+                return []
+
+            def place_order(self, body):
+                placed.append(body)
+                return {"ordId": "close"}
+
+        with patch("watchdog.OKX", Exchange):
+            result = run_once(self.root)
+        self.assertEqual(result["reason"], "unprotected_position")
+        self.assertEqual(result["action"], "closing")
+        self.assertEqual(len(placed), 1)
+        self.assertEqual(placed[0]["reduceOnly"], "true")
+        self.assertEqual(placed[0]["side"], "sell")
+        store = Store(self.root)
+        self.assertIsNotNone(store.get("runtime", "halt"))
+        self.assertIsNotNone(store.get("execution", "active")["pending_close"])
+        store.close()
+
+    def test_watchdog_checks_protection_even_with_stale_heartbeat(self):
+        config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())
+        config["mode"] = "demo"
+        (self.root / "state" / "config.json").write_text(json.dumps(config))
+        store = Store(self.root)
+        store.put("execution", "active", {
+            "id": "active", "state": "active", "mode": "demo", "entry_id": "entry",
+            "stop_id": "stop", "orders": [], "plan": {"stop_price": "90"},
+            "proposal": {"symbol": "BTC-USDT-SWAP", "direction": "long"},
+        })
+        store.close()
+        placed = []
+
+        class Exchange:
+            def __init__(self, _config):
+                pass
+
+            def positions(self):
+                return [{"instId": "BTC-USDT-SWAP", "pos": "1",
+                         "mgnMode": "isolated", "posSide": "net"}]
+
+            def pending_orders(self):
+                return []
+
+            def algos(self, symbol=None):
+                return []
+
+            def place_order(self, body):
+                placed.append(body)
+                return {"ordId": "close"}
+
+        with patch("watchdog.OKX", Exchange):
+            result = run_once(self.root)
+        self.assertEqual(result["reason"], "unprotected_position")
+        self.assertEqual(len(placed), 1)
+
+    def test_watchdog_unknown_close_result_is_not_resubmitted(self):
+        config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())
+        config["mode"] = "demo"
+        (self.root / "state" / "config.json").write_text(json.dumps(config))
+        save_json(self.root / "state" / "health.json", {"at": utcnow(), "ok": True})
+        store = Store(self.root)
+        store.put("execution", "active", {
+            "id": "active", "state": "active", "mode": "demo", "entry_id": "entry",
+            "stop_id": "stop", "orders": [], "plan": {"stop_price": "90"},
+            "proposal": {"symbol": "BTC-USDT-SWAP", "direction": "long"},
+        })
+        store.close()
+        attempts = {"count": 0}
+
+        class Exchange:
+            def __init__(self, _config):
+                pass
+
+            def positions(self):
+                return [{"instId": "BTC-USDT-SWAP", "pos": "1",
+                         "mgnMode": "isolated", "posSide": "net"}]
+
+            def pending_orders(self):
+                return []
+
+            def algos(self, symbol=None):
+                return []
+
+            def place_order(self, body):
+                attempts["count"] += 1
+                raise ExchangeError("unknown close result")
+
+        with patch("watchdog.OKX", Exchange):
+            first = run_once(self.root)
+            second = run_once(self.root)
+        self.assertEqual(first["reason"], "unprotected_close_failed")
+        self.assertEqual(second["reason"], "unprotected_position")
+        self.assertEqual(attempts["count"], 1)
+        store = Store(self.root)
+        self.assertIsNotNone(store.get("execution", "active")["pending_close"])
+        store.close()
+
+    def test_watchdog_accepts_verified_exchange_stop(self):
+        config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())
+        config["mode"] = "demo"
+        (self.root / "state" / "config.json").write_text(json.dumps(config))
+        save_json(self.root / "state" / "health.json", {"at": utcnow(), "ok": True})
+        store = Store(self.root)
+        store.put("execution", "active", {
+            "id": "active", "state": "active", "mode": "demo", "entry_id": "entry",
+            "stop_id": "stop", "orders": [], "plan": {"stop_price": "90"},
+            "proposal": {"symbol": "BTC-USDT-SWAP", "direction": "long"},
+        })
+        store.close()
+
+        class Exchange:
+            def __init__(self, _config):
+                pass
+
+            def positions(self):
+                return [{"instId": "BTC-USDT-SWAP", "pos": "2",
+                         "mgnMode": "isolated", "posSide": "net"}]
+
+            def pending_orders(self):
+                return []
+
+            def algos(self, symbol=None):
+                return [{"instId": "BTC-USDT-SWAP", "algoClOrdId": "stop",
+                         "slTriggerPx": "90", "sz": "2", "side": "sell",
+                         "reduceOnly": "true"}]
+
+        with patch("watchdog.OKX", Exchange):
+            result = run_once(self.root)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["active"], "active")
+
+    def test_engine_places_stop_on_the_position_exit_side(self):
+        class Exchange:
+            def __init__(self):
+                self.requests = []
+
+            def algos(self, symbol=None):
+                return []
+
+            def place_stop(self, body):
+                self.requests.append(body)
+                return {"algoId": "native-stop"}
+
+        store = Store(self.root)
+        exchange = Exchange()
+        engine = Engine(store, exchange, self.config)
+        for direction, expected_side in (("long", "sell"), ("short", "buy")):
+            execution = {"id": f"stop-{direction}",
+                         "proposal_id": self.proposal["proposal_id"],
+                         "proposal": {**self.proposal, "direction": direction},
+                         "plan": {"stop_price": "90"},
+                         "stop_id": f"stop-id-{direction}",
+                         "orders": [], "state": "entered"}
+            self.assertTrue(engine._stop(execution, 1))
+            self.assertEqual(exchange.requests[-1]["side"], expected_side)
+            self.assertEqual(exchange.requests[-1]["reduceOnly"], "true")
+        store.close()
+
+    def test_watchdog_rechecks_protection_after_acquiring_lock(self):
+        config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())
+        config["mode"] = "demo"
+        (self.root / "state" / "config.json").write_text(json.dumps(config))
+        save_json(self.root / "state" / "health.json", {"at": utcnow(), "ok": True})
+        store = Store(self.root)
+        store.put("execution", "active", {
+            "id": "active", "state": "active", "mode": "demo", "entry_id": "entry",
+            "stop_id": "stop", "orders": [], "plan": {"stop_price": "90"},
+            "proposal": {"symbol": "BTC-USDT-SWAP", "direction": "long"},
+        })
+        store.close()
+        algo_calls = {"count": 0}
+        placed = []
+
+        class Exchange:
+            def __init__(self, _config):
+                pass
+
+            def positions(self):
+                return [{"instId": "BTC-USDT-SWAP", "pos": "2",
+                         "mgnMode": "isolated", "posSide": "net"}]
+
+            def pending_orders(self):
+                return []
+
+            def algos(self, symbol=None):
+                algo_calls["count"] += 1
+                if algo_calls["count"] < 3:
+                    return []
+                return [{"instId": "BTC-USDT-SWAP", "algoClOrdId": "stop",
+                         "slTriggerPx": "90", "sz": "2", "side": "sell",
+                         "reduceOnly": "true"}]
+
+            def place_order(self, body):
+                placed.append(body)
+                return {"ordId": "close"}
+
+        with patch("watchdog.OKX", Exchange):
+            result = run_once(self.root)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["protection"], "protected")
+        self.assertEqual(placed, [])
+        store = Store(self.root)
+        self.assertIsNone(store.get("runtime", "halt"))
+        store.close()
 
     def test_heartbeat_refresh_does_not_require_runtime_lock(self):
         heartbeat = Heartbeat(self.root, 15, state="running")
@@ -286,6 +631,22 @@ class RuntimeInvariantTests(unittest.TestCase):
         self.assertEqual(first["state"], "rejected")
         self.assertEqual(second["state"], "pending")
 
+    def test_submit_rejects_mismatched_strategy_identity(self):
+        class MemoryStore:
+            def get(self, kind, key):
+                return None
+
+            def all(self, kind):
+                return []
+
+        supervisor = object.__new__(Supervisor)
+        supervisor.store = MemoryStore()
+        supervisor.config = {**self.config, "strategy_version": "stable",
+                             "feature_version": "market-2"}
+        proposal = {**self.proposal, "strategy_version": "other"}
+        with self.assertRaisesRegex(ValueError, "active policy"):
+            supervisor.submit(proposal)
+
     def test_technical_rejections_cannot_become_cooldown_sources(self):
         self.assertFalse(Supervisor._cooldown_source({
             "state": "rejected", "rejection": "symbol_direction_cooldown",
@@ -343,6 +704,8 @@ class RuntimeInvariantTests(unittest.TestCase):
 
     def test_replay_is_offline_and_idempotent(self):
         store = Store(self.root)
+        register(store, "challenger-test", "market-2", "a" * 64,
+                 "market-2", digest(self.config), "shadow")
         base_features = {"atr": 2.0, "atr_p95": 10.0, "rsi_1h": 45.0, "rsi_4h": 60.0,
                          "macd_dif": 1.0, "macd_dea": 1.0, "high_24h": 101.0,
                          "low_24h": 90.0, "high_7d": 99.0, "low_7d": 90.0,
@@ -352,22 +715,68 @@ class RuntimeInvariantTests(unittest.TestCase):
             store.put("snapshot", f"s{index}", {"snapshot_id": f"{index:032x}", "created_at": f"2026-09-05T00:0{index}:00+00:00",
                                                   "symbol": "BTC-USDT-SWAP", "price": price, "funding": 0.0,
                                                   "features": dict(base_features)}, immutable=True)
-        first = replay(store, "challenger-test", "market-2", horizon=1)
-        second = replay(store, "challenger-test", "market-2", horizon=1)
+        first = replay(store, "challenger-test", "market-2", horizon=1,
+                       config=self.config)
+        second = replay(store, "challenger-test", "market-2", horizon=1,
+                        config=self.config)
         self.assertGreater(len(first), 0)
         self.assertEqual(len(first), len(second))
         self.assertEqual(len(store.all("shadow_result")), len(first))
-        self.assertTrue(any(item["exit_reason"] == "tp1" for item in first))
+        self.assertTrue(any(any(leg["reason"] == "tp1" for leg in item["exit_legs"])
+                            for item in first))
         store.close()
+
+    def test_replay_requires_registered_strategy(self):
+        store = Store(self.root)
+        with self.assertRaisesRegex(ValueError, "not registered"):
+            replay(store, "missing", "v1", horizon=1, config=self.config)
+        store.close()
+
+    def test_replay_uses_post_entry_candle_extremes_conservatively(self):
+        candidate = {"direction": "long", "entry": 100.0, "stop": 90.0,
+                     "tp1": 110.0, "tp2": 120.0,
+                     "created_at": "2026-09-05T00:00:00+00:00"}
+        future = [{"created_at": "2026-09-05T02:00:00+00:00", "price": 105.0,
+                   "candles_1h": [[str(1788566400000), "100", "111", "89", "105",
+                                    "1", "0", "0", "1"]]}]
+        result = _simulate(candidate, future, self.config)
+        self.assertEqual(result["exit_reason"], "stop_loss")
+        self.assertEqual(result["exit_price"], 90.0)
+
+    def test_replay_applies_time_reduce_then_time_close(self):
+        candidate = {"direction": "long", "entry": 100.0, "stop": 50.0,
+                     "tp1": 200.0, "tp2": 300.0,
+                     "created_at": "2026-09-05T00:00:00+00:00"}
+        future = [
+            {"created_at": "2026-09-06T01:00:00+00:00", "price": 110.0},
+            {"created_at": "2026-09-07T01:00:00+00:00", "price": 111.0},
+        ]
+        result = _simulate(candidate, future, self.config)
+        self.assertEqual([leg["reason"] for leg in result["exit_legs"]],
+                         ["time_reduce", "time_close"])
+        self.assertEqual([leg["quantity"] for leg in result["exit_legs"]], [.5, .5])
+
+    def test_replay_records_tp1_before_tp2_in_same_observation(self):
+        candidate = {"direction": "long", "entry": 100.0, "stop": 90.0,
+                     "tp1": 110.0, "tp2": 120.0,
+                     "created_at": "2026-09-05T00:00:00+00:00"}
+        result = _simulate(candidate, [
+            {"created_at": "2026-09-05T01:00:00+00:00", "price": 121.0},
+        ], self.config)
+        self.assertEqual([leg["reason"] for leg in result["exit_legs"]], ["tp1", "tp2"])
+        self.assertEqual([leg["quantity"] for leg in result["exit_legs"]], [.5, .5])
 
     def test_challenger_score_requires_sample_and_gate(self):
         store = Store(self.root)
         prompt_hash = "a" * 64
         policy_hash = "b" * 64
-        register(store, "baseline", "challenger-1", prompt_hash, "market-2", policy_hash, "shadow")
+        strategy = register(store, "baseline", "challenger-1", prompt_hash,
+                            "market-2", policy_hash, "shadow")
+        identity = strategy_identity(strategy)
         for index in range(3):
             store.put("shadow_result", f"r{index}", {"shadow_id": f"{index:032x}", "strategy_id": "baseline",
-                                                    "strategy_version": "challenger-1", "strategy_hash": "c" * 64,
+                                                    "strategy_version": "challenger-1", "strategy_hash": identity,
+                                                    "simulation_version": EVIDENCE_MODEL_VERSION,
                                                     "symbol": "BTC-USDT-SWAP", "direction": "long", "net_pnl": 1.0})
         report = score(store, strategy_id="baseline", version="challenger-1", min_samples=3)
         self.assertTrue(report["eligible"])
@@ -378,23 +787,109 @@ class RuntimeInvariantTests(unittest.TestCase):
         self.assertEqual(promote(store, "baseline", "challenger-1", "active", report, "operator")["status"], "active")
         store.close()
 
+    def test_promotion_rejects_modified_score_report(self):
+        store = Store(self.root)
+        strategy = register(store, "baseline", "challenger-1", "a" * 64,
+                            "market-2", "b" * 64, "shadow")
+        identity = strategy_identity(strategy)
+        store.put("shadow_result", "r1", {
+            "shadow_id": "1" * 32, "strategy_id": "baseline",
+            "strategy_version": "challenger-1", "strategy_hash": identity,
+            "simulation_version": EVIDENCE_MODEL_VERSION,
+            "symbol": "BTC-USDT-SWAP", "direction": "long", "net_pnl": 1.0,
+        })
+        report = score(store, strategy_id="baseline", version="challenger-1",
+                       min_samples=1)
+        forged = {**report, "stats": {**report["stats"], "net_pnl": 999}}
+        with self.assertRaisesRegex(ValueError, "immutable locally generated"):
+            promote(store, "baseline", "challenger-1", "canary", forged, "operator")
+        store.close()
+
+    def test_promotion_rejects_score_after_evidence_changes(self):
+        store = Store(self.root)
+        strategy = register(store, "baseline", "challenger-1", "a" * 64,
+                            "market-2", "b" * 64, "shadow")
+        identity = strategy_identity(strategy)
+        first = {"shadow_id": "1" * 32, "strategy_id": "baseline",
+                 "strategy_version": "challenger-1", "strategy_hash": identity,
+                 "simulation_version": EVIDENCE_MODEL_VERSION,
+                 "symbol": "BTC-USDT-SWAP", "direction": "long", "net_pnl": 1.0}
+        store.put("shadow_result", first["shadow_id"], first)
+        report = score(store, strategy_id="baseline", version="challenger-1", min_samples=1)
+        second = {**first, "shadow_id": "2" * 32, "net_pnl": -2.0}
+        store.put("shadow_result", second["shadow_id"], second)
+        with self.assertRaisesRegex(ValueError, "stale"):
+            promote(store, "baseline", "challenger-1", "canary", report, "operator")
+        store.close()
+
+    def test_challenger_score_quarantines_mismatched_strategy_hash(self):
+        store = Store(self.root)
+        register(store, "baseline", "challenger-1", "a" * 64,
+                 "market-2", "b" * 64, "shadow")
+        store.put("shadow_result", "r1", {
+            "shadow_id": "1" * 32, "strategy_id": "baseline",
+            "strategy_version": "challenger-1", "strategy_hash": "c" * 64,
+            "symbol": "BTC-USDT-SWAP", "direction": "long", "net_pnl": 1.0,
+        })
+        report = score(store, strategy_id="baseline", version="challenger-1", min_samples=1)
+        self.assertEqual(report["rejected_results"], 1)
+        self.assertEqual(report["stats"]["trades"], 0)
+        self.assertFalse(report["eligible"])
+        store.close()
+
     def test_canary_uses_snapshots_without_exchange_orders(self):
         store = Store(self.root)
-        register(store, "baseline", "canary-1", "a" * 64, "market-2", "b" * 64, "canary")
+        canary_config = {**self.config, "canary_max_open_positions": 1,
+                         "feature_version": "market-2"}
+        register(store, "baseline", "canary-1", "a" * 64, "market-2",
+                 digest(canary_config), "canary")
         features = {"atr": 2.0, "atr_p95": 10.0, "rsi_1h": 45.0, "rsi_4h": 60.0,
                     "macd_dif": 1.0, "macd_dea": 1.0, "high_24h": 101.0, "low_24h": 90.0,
                     "high_7d": 99.0, "low_7d": 90.0, "closed_4h": 100.0, "closed_1h": 100.0,
                     "volume_4h_ratio": 2.0, "lower_wick_ratio": 2.0, "upper_wick_ratio": 1.0}
-        for index, price in enumerate((100.0, 110.0)):
+        for index, price in enumerate((100.0, 110.0, 111.0)):
             store.put("snapshot", f"c{index}", {"snapshot_id": f"{index+10:032x}",
                                                   "created_at": f"2026-09-05T01:0{index}:00+00:00",
                                                   "symbol": "BTC-USDT-SWAP", "price": price,
                                                   "features": dict(features), "funding": 0.0}, immutable=True)
-        result = canary_tick(store, {"canary_max_open_positions": 1, "taker_fee_pct": .0006})
+        result = canary_tick(store, canary_config)
         self.assertEqual(result["opened"], 1)
         self.assertEqual(result["closed"], 1)
         self.assertEqual(len(store.all("canary_result")), 1)
-        self.assertEqual(store.all("canary_result")[0]["exit_reason"], "tp1")
+        canary_result = store.all("canary_result")[0]
+        self.assertEqual(canary_result["exit_reason"], "tp2")
+        self.assertEqual([leg["reason"] for leg in canary_result["exit_legs"]],
+                         ["tp1", "tp2"])
+        store.close()
+
+    def test_canary_closes_remaining_position_after_48_hours(self):
+        store = Store(self.root)
+        canary_config = {**self.config, "canary_max_open_positions": 1,
+                         "feature_version": "market-2", "close_at_hours": 48}
+        register(store, "baseline", "canary-1", "a" * 64, "market-2",
+                 digest(canary_config), "canary")
+        features = {"atr": 2.0, "atr_p95": 10.0, "rsi_1h": 45.0, "rsi_4h": 60.0,
+                    "macd_dif": 1.0, "macd_dea": 1.0, "high_24h": 101.0, "low_24h": 90.0,
+                    "high_7d": 99.0, "low_7d": 90.0, "closed_4h": 100.0, "closed_1h": 100.0,
+                    "volume_4h_ratio": 2.0, "lower_wick_ratio": 2.0, "upper_wick_ratio": 1.0}
+        points = (
+            ("2026-09-05T01:00:00+00:00", 100.0),
+            ("2026-09-05T02:00:00+00:00", 108.0),
+            ("2026-09-07T02:00:00+00:00", 106.0),
+        )
+        for index, (created_at, price) in enumerate(points):
+            store.put("snapshot", f"t{index}", {"snapshot_id": f"{index+20:032x}",
+                                                  "created_at": created_at,
+                                                  "symbol": "BTC-USDT-SWAP", "price": price,
+                                                  "features": dict(features), "funding": 0.0}, immutable=True)
+        result = canary_tick(store, canary_config)
+        self.assertEqual(result["opened"], 1)
+        self.assertEqual(result["closed"], 1)
+        canary_result = store.all("canary_result")[0]
+        self.assertEqual(canary_result["exit_reason"], "time_close")
+        self.assertEqual([leg["reason"] for leg in canary_result["exit_legs"]],
+                         ["tp1", "time_close"])
+        self.assertAlmostEqual(sum(leg["quantity"] for leg in canary_result["exit_legs"]), 1.0)
         store.close()
 
 

@@ -16,6 +16,20 @@ def floor_lot(value, lot):
     return (dec(value)/dec(lot)).to_integral_value(rounding=ROUND_DOWN)*dec(lot)
 
 
+def estimated_cost_fraction(config, include_slippage=False):
+    """Conservative round-trip cost fraction used by gates and simulations."""
+    return (2 * config["taker_fee_pct"] + config["funding_reserve_pct"]
+            + (config.get("slippage_pct", 0) if include_slippage else 0))
+
+
+def estimated_trade_cost(entry_notional, exit_notional, config, include_slippage=True):
+    reserve = config["funding_reserve_pct"]
+    if include_slippage:
+        reserve += config.get("slippage_pct", 0)
+    return ((entry_notional + exit_notional) * config["taker_fee_pct"]
+            + entry_notional * reserve)
+
+
 def instrument_valid(instrument, config):
     return (instrument["instId"] in config["symbols"] and instrument.get("state") == "live"
             and instrument.get("ctType") == "linear" and instrument.get("settleCcy") == "USDT"
@@ -52,7 +66,7 @@ def evaluate(proposal, current_price=None, config=None, snapshot=None, now=None)
         errors.append("entry_too_far")
     if proposal["signal_strength"] == "weak" and not config["allow_weak_signals"]:
         errors.append("weak_signals_disabled")
-    cost = 2*config["taker_fee_pct"] + config["funding_reserve_pct"]
+    cost = estimated_cost_fraction(config)
     # Current price is only a freshness check; R:R uses the immutable proposal entry.
     rr = calculate_rr(proposal, None, cost)
     if rr < {"strong": 2, "medium": 2.5, "weak": 3}[proposal["signal_strength"]]:
@@ -95,7 +109,8 @@ def size_order(proposal, ticker, instrument, account, config):
     gate = evaluate(proposal, float(entry), config)
     if not gate["ok"]:
         raise ValueError("entry recheck: " + ",".join(gate["errors"]))
-    risk_per_coin = abs(entry-dec(proposal["stop_loss"])) + entry*dec(2*config["taker_fee_pct"] + config["funding_reserve_pct"] + config["slippage_pct"])
+    risk_per_coin = (abs(entry-dec(proposal["stop_loss"]))
+                     + entry*dec(estimated_cost_fraction(config, include_slippage=True)))
     equity, available = dec(account["equity"]), dec(account["available"])
     if min(equity, available) <= 0:
         raise ValueError("no available equity")

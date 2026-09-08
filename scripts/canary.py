@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import argparse
-import time
 import uuid
-from collections import defaultdict
 
-from common import ROOT, Store, canonical, load_config, save_json, timestamp, utcnow
-from replay import _candidate, _simulate
-from strategy_registry import current_status, list_strategies, strategy_key
+from common import ROOT, Store, canonical, digest, load_config, save_json, timestamp, utcnow
+from replay import (_advance_simulation, _candidate, _new_simulation,
+                    _simulation_result)
+from strategy_registry import list_strategies, strategy_identity, strategy_key
 
 
 def _rank(strength):
@@ -21,15 +20,16 @@ def _best_candidate(snapshot, strategy):
     for direction in ("long", "short"):
         for condition in "ABC":
             candidate = _candidate(snapshot, direction, condition, strategy["strategy_id"],
-                                   strategy["version"], strategy["feature_version"])
+                                   strategy["version"], strategy["feature_version"],
+                                   strategy_identity(strategy))
             if candidate and _rank(candidate["signal_strength"]) >= 2:
                 candidates.append(candidate)
     return max(candidates, key=lambda item: (_rank(item["signal_strength"]), item["condition"])) if candidates else None
 
 
-def _close_position(store, position, price, reason, config):
+def _close_position(store, position, simulation, config):
     candidate = position["candidate"]
-    result = _simulate(candidate, [{"price": price}], config["taker_fee_pct"] * 2)
+    result = _simulation_result(candidate, simulation, config)
     result.update({"schema_version": 2, "canary_id": position["canary_id"],
                    "strategy_id": position["strategy_id"], "strategy_version": position["strategy_version"],
                    "strategy_hash": candidate["strategy_hash"], "snapshot_id": candidate["snapshot_id"],
@@ -37,13 +37,22 @@ def _close_position(store, position, price, reason, config):
                    "condition": candidate["condition"], "entry_price": candidate["entry"],
                    "closed_at": utcnow(), "source": "live_snapshot_canary"})
     store.put("canary_result", position["canary_id"], result, immutable=True)
-    store.event("canary_closed", {"canary_id": position["canary_id"], "reason": reason,
+    store.event("canary_closed", {"canary_id": position["canary_id"], "reason": result["exit_reason"],
                                    "strategy_id": position["strategy_id"], "strategy_version": position["strategy_version"]})
 
 
 def tick(store, config, max_snapshots=1000):
     snapshots = sorted(store.all("snapshot"), key=lambda item: timestamp(item["created_at"]))[-max_snapshots:]
-    strategies = [row for row in list_strategies(store) if row["status"] == "canary"]
+    registered = [row for row in list_strategies(store) if row["status"] == "canary"]
+    strategies = [row for row in registered
+                  if row["feature_version"] == config.get("feature_version")
+                  and row["policy_hash"] == digest(config)]
+    rejected_strategies = len(registered) - len(strategies)
+    for strategy in registered:
+        if strategy not in strategies:
+            store.event("canary_skip", {"strategy_id": strategy["strategy_id"],
+                                         "version": strategy["version"],
+                                         "reason": "registered_identity_mismatch"})
     processed = opened = closed = 0
     for strategy in strategies:
         skey = strategy_key(strategy["strategy_id"], strategy["version"])
@@ -57,17 +66,21 @@ def tick(store, config, max_snapshots=1000):
                 position = store.get("canary_position", pkey)
                 if position and position.get("state") == "open":
                     candidate = position["candidate"]
-                    price = float(item["price"])
-                    long = candidate["direction"] == "long"
-                    hit_stop = price <= candidate["stop"] if long else price >= candidate["stop"]
-                    hit_tp = price >= candidate["tp1"] if long else price <= candidate["tp1"]
-                    if hit_stop or hit_tp:
-                        _close_position(store, position, candidate["stop"] if hit_stop else candidate["tp1"],
-                                        "sl" if hit_stop else "tp1", config)
-                        store.put("canary_position", pkey, {**position, "state": "closed", "closed_at": utcnow()})
+                    simulation = position.get("simulation") or _new_simulation(candidate)
+                    previous_exits = len(simulation["exits"])
+                    _advance_simulation(candidate, simulation, item, config)
+                    if simulation["closed"]:
+                        _close_position(store, position, simulation, config)
+                        store.put("canary_position", pkey, {**position, "simulation": simulation,
+                                                            "state": "closed", "closed_at": utcnow()})
                         closed += 1
                     else:
-                        store.put("canary_position", pkey, {**position, "last_price": price, "last_snapshot_id": item["snapshot_id"]})
+                        if len(simulation["exits"]) > previous_exits:
+                            store.event("canary_reduced", {"canary_id": position["canary_id"],
+                                                           "exit": simulation["exits"][-1]})
+                        store.put("canary_position", pkey, {**position, "simulation": simulation,
+                                                            "last_price": float(item["price"]),
+                                                            "last_snapshot_id": item["snapshot_id"]})
                 elif item["features"].get("atr", 0) > item["features"].get("atr_p95", float("inf")):
                     store.event("canary_skip", {"strategy_id": strategy["strategy_id"], "version": strategy["version"],
                                                  "symbol": symbol, "reason": "market_too_volatile"})
@@ -81,7 +94,8 @@ def tick(store, config, max_snapshots=1000):
                         position = {"schema_version": 2, "canary_id": uuid.uuid4().hex,
                                     "strategy_id": strategy["strategy_id"], "strategy_version": strategy["version"],
                                     "symbol": symbol, "candidate": candidate, "opened_at": item["created_at"],
-                                    "last_price": item["price"], "last_snapshot_id": item["snapshot_id"], "state": "open"}
+                                    "last_price": item["price"], "last_snapshot_id": item["snapshot_id"],
+                                    "simulation": _new_simulation(candidate), "state": "open"}
                         store.put("canary_position", pkey, position)
                         store.event("canary_opened", {"canary_id": position["canary_id"], "strategy_id": strategy["strategy_id"],
                                                        "version": strategy["version"], "symbol": symbol,
@@ -92,7 +106,8 @@ def tick(store, config, max_snapshots=1000):
                 processed += 1
             if cursor["created_at"] != "1970-01-01T00:00:00+00:00":
                 store.put("canary_cursor", cursor_key, cursor)
-    return {"strategies": len(strategies), "snapshots_processed": processed,
+    return {"strategies": len(strategies), "rejected_strategies": rejected_strategies,
+            "snapshots_processed": processed,
             "opened": opened, "closed": closed, "open_positions": len([p for p in store.all("canary_position") if p.get("state") == "open"])}
 
 

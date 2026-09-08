@@ -159,6 +159,9 @@ class Supervisor:
         validate(proposal, PROPOSAL)
         proposal.setdefault("strategy_version", self.config["strategy_version"])
         proposal.setdefault("feature_version", self.config["feature_version"])
+        if (proposal["strategy_version"] != self.config["strategy_version"]
+                or proposal["feature_version"] != self.config["feature_version"]):
+            raise ValueError("proposal strategy identity does not match active policy")
         pid = proposal["proposal_id"]
         existing = self.store.get("proposal", pid)
         if existing:

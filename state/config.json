@@ -3,7 +3,7 @@
   "strategy_id": "baseline",
   "strategy_version": "baseline-2",
   "feature_version": "market-2",
-  "mode": "live",
+  "mode": "demo",
   "symbols": [
     "BTC-USDT-SWAP",
     "ETH-USDT-SWAP",

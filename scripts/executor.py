@@ -1,4 +1,5 @@
 """Deterministic single-position engine; call tick under common.state_lock."""
+import math
 import time
 import uuid
 
@@ -6,6 +7,7 @@ from common import digest, timestamp, utcnow
 from market import quote
 from okx import ExchangeError
 from risk_gate import dec, floor_lot, size_order, evaluate
+from strategy_registry import strategy_identity, strategy_key
 
 
 class Engine:
@@ -24,6 +26,17 @@ class Engine:
     def halt(self, reason):
         self.store.put("runtime", "halt", {"at": utcnow(), "reason": reason})
         self.store.event("halt", {"reason": reason})
+
+    def _strategy_metadata(self, execution):
+        proposal = execution["proposal"]
+        strategy_id = execution.get("strategy_id") or self.config.get("strategy_id")
+        version = execution.get("strategy_version") or proposal.get("strategy_version")
+        if strategy_id and version:
+            strategy = self.store.get("strategy", strategy_key(strategy_id, version))
+            if strategy:
+                return strategy_id, version, strategy_identity(strategy)
+        # Legacy executions may predate the strategy registry binding.
+        return strategy_id, version, execution.get("strategy_hash") or digest(proposal)
 
     def reconcile_account(self):
         """Fail closed when the exchange contains state this process did not claim."""
@@ -74,6 +87,10 @@ class Engine:
             raise ValueError("approval expired")
         if record["policy_hash"] != digest(self.config):
             raise ValueError("configuration changed since approval")
+        strategy_id, strategy_version, strategy_hash = self._strategy_metadata({"proposal": p})
+        if not strategy_id or not strategy_version or not self.store.get(
+                "strategy", strategy_key(strategy_id, strategy_version)):
+            raise ValueError("approved proposal strategy is not registered")
         if self.exchange.positions() or self.exchange.pending_orders() or self.exchange.algos():
             raise ValueError("dedicated account must be flat and free of existing orders")
         account = self.exchange.account()
@@ -88,6 +105,8 @@ class Engine:
         self.exchange.set_leverage(p["symbol"], p["leverage"])
         e = {"id": uuid.uuid4().hex, "proposal_id": p["proposal_id"], "proposal": p,
              "state": "entry_requested", "mode": self.config["mode"], "plan": plan,
+             "strategy_id": strategy_id, "strategy_version": strategy_version,
+             "strategy_hash": strategy_hash,
              "account_equity": float(account["equity"]),
              "created_at": time.time(), "entry_id": uuid.uuid4().hex,
              "stop_id": uuid.uuid4().hex, "orders": [], "tp1_done": False, "time_reduced": False}
@@ -139,8 +158,10 @@ class Engine:
         self.store.put("proposal", e["proposal_id"], record)
         self.store.event("closed", e)
 
-    def _stop(self, e, size):
-        stops = [a for a in self.exchange.algos(e["proposal"]["symbol"]) if a.get("algoClOrdId") == e["stop_id"]]
+    def stop_is_verified(self, e, size, algos=None):
+        """Validate exchange-native protection without creating or modifying it."""
+        algos = self.exchange.algos(e["proposal"]["symbol"]) if algos is None else algos
+        stops = [a for a in algos if a.get("algoClOrdId") == e["stop_id"]]
         expected_side = "sell" if e["proposal"]["direction"] == "long" else "buy"
         for stop in stops:
             reduce_only = stop.get("reduceOnly")
@@ -151,14 +172,20 @@ class Engine:
             if (dec(stop.get("slTriggerPx") or 0) == dec(e["plan"]["stop_price"])
                     and dec(stop.get("sz") or 0) >= size and stop.get("side") == expected_side
                     and reduce_ok):
-                e["protected"] = True
-                self.save(e)
                 return True
+        return False
+
+    def _stop(self, e, size):
+        if self.stop_is_verified(e, size):
+            e["protected"] = True
+            self.save(e)
+            return True
         if e.get("protected") or e.get("stop_requested"):
             # Missing/invalid protection is an exit trigger, not a reason to improvise a new stop.
             return False
         e["stop_requested"] = True
         self.save(e)
+        expected_side = "sell" if e["proposal"]["direction"] == "long" else "buy"
         body = {"instId": e["proposal"]["symbol"], "tdMode": "isolated", "posSide": "net",
                 "side": expected_side, "ordType": "conditional", "sz": str(size),
                 "slTriggerPx": e["plan"]["stop_price"], "slOrdPx": "-1", "slTriggerPxType": "mark",
@@ -175,6 +202,24 @@ class Engine:
         # Do not recurse or close in the same tick: the exchange is eventually consistent.
         # The next poll verifies the native stop independently before managing the position.
         return True
+
+    def close_unprotected(self):
+        """Close an exchange position only when its native stop is still absent."""
+        e = self.active()
+        if not e:
+            return {"state": "idle"}
+        size = self._position(e)
+        if size == 0:
+            return {"state": "flat", "execution_id": e["id"]}
+        if self.stop_is_verified(e, size):
+            if not e.get("protected"):
+                e["protected"] = True
+                self.save(e)
+            return {"state": "protected", "execution_id": e["id"]}
+        self.halt("active position has no verified native stop")
+        if not e.get("pending_close"):
+            self._close(e, size, "unprotected")
+        return {"state": "closing", "execution_id": e["id"], "quantity": str(size)}
 
     def _close(self, e, size, reason):
         client_id = uuid.uuid4().hex
@@ -226,14 +271,12 @@ class Engine:
             self.store.event("settlement_warning", {"proposal_id": proposal_id, "reason": fill_error})
         entry_side = "buy" if execution["proposal"]["direction"] == "long" else "sell"
         entry_qty = entry_notional = exit_qty = exit_notional = fees = 0.0
-        fill_count = 0
         for fill in fills:
             if fill.get("clOrdId") not in entry_ids | exit_ids and fill.get("ordId") not in entry_ord_ids | exit_ord_ids:
                 continue
             qty, price = float(fill.get("fillSz") or 0), float(fill.get("fillPx") or 0)
             if qty <= 0 or price <= 0:
                 continue
-            fill_count += 1
             fees += float(fill.get("fee") or 0)
             if fill.get("side") == entry_side:
                 entry_qty += qty
@@ -253,16 +296,29 @@ class Engine:
         gross = sign * (exit_notional - avg_entry * exit_qty)
         net = gross + fees + funding
         equity = float(execution.get("account_equity") or 0)
+        strategy_id, strategy_version, strategy_hash = self._strategy_metadata(execution)
+        complete = entry_qty > 0 and math.isclose(exit_qty, entry_qty,
+                                                  rel_tol=1e-9, abs_tol=1e-12)
+        if complete:
+            settlement_status = "complete"
+        elif entry_qty > 0:
+            settlement_status = ("pending_exit_fills" if exit_qty < entry_qty
+                                 else "exit_quantity_mismatch")
+        elif exit_qty > 0:
+            settlement_status = "pending_entry_fills"
+        else:
+            settlement_status = "pending_exchange_fills"
         result = {"schema_version": 2, "proposal_id": proposal_id, "execution_id": execution["id"],
-                  "strategy_hash": digest(execution["proposal"]), "symbol": symbol,
+                  "strategy_id": strategy_id, "strategy_version": strategy_version,
+                  "strategy_hash": strategy_hash, "symbol": symbol,
                   "direction": execution["proposal"]["direction"], "entry_qty": entry_qty,
                   "exit_qty": exit_qty, "avg_entry_price": avg_entry,
                   "gross_pnl": gross, "fees": fees, "funding": funding, "net_pnl": net,
                   "net_pnl_pct": net/equity if equity else None, "mfe_pct": execution.get("mfe_pct", 0.0),
                   "mae_pct": execution.get("mae_pct", 0.0), "exit_reason": execution.get("exit_reason", "unknown"),
-                  "closed_at": utcnow(), "settlement_status": "complete" if fill_count else "pending_exchange_fills",
+                  "closed_at": utcnow(), "settlement_status": settlement_status,
                   "settlement_error": fill_error}
-        if fill_count:
+        if complete:
             self.store.put("trade_result", proposal_id, result, immutable=True)
         return result
 
@@ -273,7 +329,8 @@ class Engine:
             if execution.get("state") == "closed" and not self.store.get("trade_result", execution["proposal_id"]):
                 result = self._settle(execution)
                 if result["settlement_status"] == "complete":
-                    self.store.put("trade_result", execution["proposal_id"], result, immutable=True)
+                    execution["settlement"] = result
+                    self.save(execution)
                 results.append(result)
         return results
 
@@ -344,7 +401,7 @@ class Engine:
         if self.store.get("runtime", "halt"):
             self._close(e, size, "circuit_breaker")
             return e
-        if not e["tp1_done"] and held >= self.config["close_at_hours"]*3600:
+        if held >= self.config["close_at_hours"]*3600:
             self._close(e, size, "time_close")
             return e
         if self.drawdown(self.exchange.account()):
