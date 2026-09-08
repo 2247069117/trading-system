@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
-from common import Store, digest, save_json, utcnow
+from common import Store, digest, read_json, save_json, state_lock, utcnow
 from risk_gate import evaluate
 from executor import Engine
 from analytics import summarize
@@ -17,7 +17,7 @@ from watchdog import run_once
 from replay import replay
 from strategy_registry import register, score, promote
 from canary import tick as canary_tick
-from supervisor import Supervisor
+from supervisor import Heartbeat, Supervisor
 
 
 class RuntimeInvariantTests(unittest.TestCase):
@@ -117,6 +117,76 @@ class RuntimeInvariantTests(unittest.TestCase):
         store = Store(self.root)
         self.assertIsNotNone(store.get("runtime", "halt"))
         store.close()
+
+    def test_watchdog_halt_does_not_wait_for_runtime_lock(self):
+        config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())
+        config["mode"] = "demo"
+        (self.root / "state" / "config.json").write_text(json.dumps(config))
+        with patch.dict(os.environ, {"TRADING_WATCHDOG_FAILURE_THRESHOLD": "1"}):
+            with state_lock(self.root):
+                result = run_once(self.root)
+        self.assertTrue(result["halted"])
+        store = Store(self.root)
+        self.assertIsNotNone(store.get("runtime", "halt"))
+        store.close()
+
+    def test_active_execution_gets_bounded_heartbeat_grace(self):
+        config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())
+        config["mode"] = "demo"
+        (self.root / "state" / "config.json").write_text(json.dumps(config))
+        old = datetime.fromtimestamp(time.time() - 90, timezone.utc).isoformat()
+        save_json(self.root / "state" / "health.json", {"at": old, "ok": True})
+        store = Store(self.root)
+        store.put("execution", "active", {
+            "id": "active", "state": "active", "mode": "demo", "entry_id": "entry",
+            "stop_id": "stop", "orders": [], "proposal": {"symbol": "BTC-USDT-SWAP"},
+        })
+        store.close()
+
+        class Exchange:
+            def __init__(self, _config):
+                pass
+
+            def positions(self):
+                return []
+
+            def pending_orders(self):
+                return []
+
+            def algos(self):
+                return []
+
+        with patch("watchdog.OKX", Exchange):
+            result = run_once(self.root)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["active"], "active")
+
+    def test_active_execution_grace_remains_bounded(self):
+        config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())
+        config["mode"] = "demo"
+        (self.root / "state" / "config.json").write_text(json.dumps(config))
+        old = datetime.fromtimestamp(time.time() - 130, timezone.utc).isoformat()
+        save_json(self.root / "state" / "health.json", {"at": old, "ok": True})
+        store = Store(self.root)
+        store.put("execution", "active", {
+            "id": "active", "state": "active", "mode": "demo", "entry_id": "entry",
+            "stop_id": "stop", "orders": [], "proposal": {"symbol": "BTC-USDT-SWAP"},
+        })
+        store.close()
+        with patch.dict(os.environ, {"TRADING_WATCHDOG_FAILURE_THRESHOLD": "1"}):
+            result = run_once(self.root)
+        self.assertTrue(result["halted"])
+        self.assertEqual(result["failures"], 1)
+
+    def test_heartbeat_refresh_does_not_require_runtime_lock(self):
+        heartbeat = Heartbeat(self.root, 15, state="running")
+        with state_lock(self.root):
+            heartbeat.start()
+            health = read_json(self.root / "state" / "health.json")
+            heartbeat.finish(state="idle")
+        self.assertTrue(health["ok"])
+        self.assertEqual(health["state"], "running")
+        self.assertEqual(read_json(self.root / "state" / "health.json")["state"], "idle")
 
     def test_success_resets_reconciliation_failure_streak(self):
         config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())

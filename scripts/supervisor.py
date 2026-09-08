@@ -2,11 +2,14 @@
 """CLI boundary between Hermes workers and the deterministic trading engine."""
 import argparse
 import math
+import os
+import threading
 import time
 import uuid
 from pathlib import Path
 
-from common import ROOT, Store, canonical, digest, load_config, read_json, save_json, state_lock, timestamp, utcnow
+from common import (ROOT, StateLockBusy, Store, canonical, digest, load_config,
+                    read_json, save_json, state_lock, timestamp, utcnow)
 from executor import Engine
 from market import quote, signal, snapshot
 from okx import OKX
@@ -14,6 +17,55 @@ from risk_gate import evaluate, instrument_valid
 from schema import PROPOSAL, VERDICT, validate
 from alert import emit
 from strategy_registry import register
+
+
+class Heartbeat:
+    """Refresh process liveness independently of the serialized trading tick."""
+
+    def __init__(self, root, poll_seconds, **fields):
+        self.path = Path(root) / "state" / "health.json"
+        self.interval = max(1, min(10, int(poll_seconds)))
+        self.fields = {"ok": True, "pid": os.getpid(), **fields}
+        self._fields_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = None
+
+    def _write(self):
+        with self._fields_lock:
+            value = {**self.fields, "at": utcnow()}
+        save_json(self.path, value)
+
+    def _run(self):
+        while not self._stop.wait(self.interval):
+            try:
+                self._write()
+            except OSError:
+                # A later refresh can recover from a transient filesystem error;
+                # a persistent failure naturally becomes a stale heartbeat.
+                continue
+
+    def start(self):
+        self._write()
+        self._thread = threading.Thread(target=self._run, name="supervisor-heartbeat", daemon=True)
+        self._thread.start()
+
+    def finish(self, **fields):
+        with self._fields_lock:
+            self.fields.update(fields)
+        self._stop.set()
+        if self._thread:
+            self._thread.join()
+        self._write()
+
+
+def finish_heartbeat(heartbeat, **fields):
+    if heartbeat is None:
+        return None
+    try:
+        heartbeat.finish(**fields)
+    except OSError as exc:
+        return str(exc)[:300]
+    return None
 
 
 class Supervisor:
@@ -249,14 +301,19 @@ def main():
     supervisor = Supervisor(store, OKX(config), config)
     try:
         while True:
+            heartbeat = None
             try:
                 # Slow public-data collection must never hold the trading engine lock.
                 if args.command in ("scan", "review"):
                     result = supervisor.scan() if args.command == "scan" else supervisor.review(args.argument)
                     print(canonical(result), flush=True)
                     break
+                command = args.command
+                if command in ("tick", "run"):
+                    heartbeat = Heartbeat(ROOT, config["poll_seconds"], state="running",
+                                          halt=store.get("runtime", "halt"))
+                    heartbeat.start()
                 with state_lock():
-                    command = args.command
                     if command == "scan":
                         result = supervisor.scan()
                     elif command == "pending":
@@ -270,10 +327,6 @@ def main():
                         result = {"pending": supervisor.pending()}
                     elif command in ("tick", "run"):
                         result = supervisor.tick()
-                        save_json(ROOT / "state" / "health.json", {"at": utcnow(), "ok": True,
-                                                                      "pid": __import__("os").getpid(),
-                                                                      "state": result.get("state"),
-                                                                      "halt": store.get("runtime", "halt")})
                     elif command == "halt":
                         supervisor.engine.halt(args.argument or "operator halt")
                         result = {"halt": True}
@@ -285,11 +338,31 @@ def main():
                     else:
                         result = {"mode": config["mode"], "active": supervisor.engine.active(), "halt": store.get("runtime", "halt"),
                                   "proposals": [{"id": r["proposal"]["proposal_id"], "state": r["state"], "rejection": r.get("rejection")} for r in store.all("proposal")]}
+                if heartbeat:
+                    heartbeat_error = finish_heartbeat(
+                        heartbeat, state=result.get("state"), halt=store.get("runtime", "halt"))
+                    heartbeat = None
+                    if heartbeat_error:
+                        raise OSError("heartbeat update failed: " + heartbeat_error)
+                print(canonical(result), flush=True)
+            except StateLockBusy as exc:
+                if args.command not in ("tick", "run"):
+                    raise
+                result = {"state": "deferred", "reason": str(exc)}
+                store.event("tick_deferred", result)
+                if heartbeat:
+                    heartbeat_error = finish_heartbeat(
+                        heartbeat, state="deferred", halt=store.get("runtime", "halt"))
+                    heartbeat = None
+                    if heartbeat_error:
+                        result["heartbeat_error"] = heartbeat_error
                 print(canonical(result), flush=True)
             except Exception as exc:
+                if heartbeat:
+                    finish_heartbeat(heartbeat, ok=False, state="failed", error=str(exc)[:300])
+                    heartbeat = None
                 if args.command != "run":
                     raise
-                save_json(ROOT / "state" / "health.json", {"at": utcnow(), "ok": False, "error": str(exc)})
                 emit(store, "critical", "supervisor_loop", "supervisor tick failed", {"error": str(exc)[:300]})
                 supervisor.engine.halt("supervisor tick failed")
                 print(canonical({"error": str(exc), "at": utcnow()}), flush=True)

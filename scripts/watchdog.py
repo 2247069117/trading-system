@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 from alert import emit
-from common import ROOT, Store, load_config, read_json, state_lock, utcnow
+from common import ROOT, Store, load_config, read_json, utcnow
 from executor import Engine
 from okx import OKX
 
@@ -54,12 +54,13 @@ def transient_failure(store, root, config, kind, code, reason, details):
     halted = store.get("runtime", "halt") is not None
     if not halted:
         try:
-            with state_lock(root):
-                Engine(store, None, config).halt(reason)
+            # The circuit-breaker write must not wait for a trading tick that owns
+            # runtime.lock. SQLite provides its own bounded writer serialization.
+            Engine(store, None, config).halt(reason)
             halted = True
-        except OSError as exc:
-            # A busy supervisor owns the non-blocking lock. Retry the halt next poll.
-            emit(store, "warning", "watchdog_lock_busy", "watchdog halt deferred",
+        except Exception as exc:
+            # Keep the failure streak so the next watchdog poll retries the write.
+            emit(store, "critical", "watchdog_halt_write_failed", "watchdog halt write failed",
                  {"error": str(exc)[:300], "reason": reason})
     return {"ok": False, "reason": reason, "failures": count, "threshold": threshold,
             "grace_remaining": 0, "halted": halted}
@@ -69,6 +70,8 @@ def run_once(root=ROOT):
     config = load_config(root)
     store = Store(root)
     try:
+        engine = Engine(store, None, config)
+        active = engine.active()
         health_path = Path(root) / "state" / "health.json"
         health = read_json(health_path) if health_path.exists() else None
         now = time.time()
@@ -78,11 +81,14 @@ def run_once(root=ROOT):
         except (KeyError, TypeError, ValueError) as exc:
             heartbeat_age = None
             heartbeat_error = str(exc)[:300]
-        max_age = max(60, int(config["poll_seconds"]) * 4)
+        base_max_age = max(60, int(config["poll_seconds"]) * 4)
+        max_age = base_max_age * (2 if active else 1)
         if health is None or heartbeat_age is None or heartbeat_age > max_age or health.get("ok") is False:
             reason = "missing heartbeat" if health is None else "stale or failed heartbeat"
             return transient_failure(store, root, config, "heartbeat", "supervisor_heartbeat", reason,
                                      {"age_seconds": heartbeat_age, "max_age_seconds": max_age,
+                                      "base_max_age_seconds": base_max_age,
+                                      "active_execution": active["id"] if active else None,
                                       "error": heartbeat_error})
         clear_failure(store, "heartbeat")
         exchange = OKX(config)
@@ -99,8 +105,7 @@ def run_once(root=ROOT):
         active = engine.active()
         if active and active.get("mode") != config["mode"]:
             emit(store, "critical", "mode_mismatch", "execution mode differs from policy")
-            with state_lock(root):
-                engine.halt("execution mode differs from policy")
+            engine.halt("execution mode differs from policy")
             return {"ok": False, "reason": "mode_mismatch"}
         return {"ok": True, "heartbeat_age": heartbeat_age, "active": active["id"] if active else None,
                 "halt": store.get("runtime", "halt")}

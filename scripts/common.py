@@ -12,6 +12,10 @@ from pathlib import Path
 ROOT = Path(os.environ.get("TRADING_SYSTEM_ROOT", Path(__file__).resolve().parents[1])).resolve()
 
 
+class StateLockBusy(OSError):
+    """Another supervisor tick currently owns the runtime state lock."""
+
+
 def utcnow():
     return datetime.now(timezone.utc).isoformat()
 
@@ -80,10 +84,16 @@ def state_lock(root=ROOT):
                 stream.write(b"0")
                 stream.flush()
             stream.seek(0)
-            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            try:
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise StateLockBusy("runtime state lock is busy") from exc
         else:
             import fcntl
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                raise StateLockBusy("runtime state lock is busy") from exc
         try:
             yield
         finally:
