@@ -389,12 +389,24 @@ class Engine:
         The dedicated account holds at most this one position, so the equity change
         between entry and the first flat observation is the trade result. The record
         is flagged `estimated` so analytics can separate it from exchange-fill
-        evidence; it never replaces a complete fill-based result.
+        evidence; it never replaces a complete fill-based result. The estimate is
+        refused when a later execution exists or the account is not flat, because
+        the equity delta would then be attributable to another trade.
         """
         proposal_id = execution["proposal_id"]
         existing = self.store.get("trade_result", proposal_id)
         if existing:
             return existing
+        later = [other for other in self.store.all("execution")
+                 if other.get("id") != execution.get("id")
+                 and float(other.get("created_at") or 0) > float(execution.get("created_at") or 0)]
+        if later:
+            # A later trade has already moved the account equity, so the delta no
+            # longer belongs to this execution. Report the gap, never invent PnL.
+            self.store.event("settlement_gap_unresolved",
+                             {"proposal_id": proposal_id,
+                              "reason": "later execution exists; equity delta is not attributable"})
+            return None
         try:
             # The equity delta only equals the trade result while the dedicated
             # account is flat; an open position would fold unrealized PnL into it.

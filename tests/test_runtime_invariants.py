@@ -1030,6 +1030,45 @@ class RuntimeInvariantTests(unittest.TestCase):
         self.assertEqual(len(store.events("settlement_estimated")), 1)
         store.close()
 
+    def test_settlement_gap_refuses_estimate_when_a_later_execution_exists(self):
+        class Exchange:
+            def fills(self, symbol, since=None):
+                return []
+
+            def bills(self, symbol, since=None):
+                return []
+
+            def positions(self):
+                return []
+
+            def account(self):
+                raise AssertionError("a later trade owns the equity delta")
+
+        store = Store(self.root)
+        closed_at = time.time() - 7200
+        older = {"id": "c" * 32, "proposal_id": self.proposal["proposal_id"],
+                 "proposal": self.proposal, "state": "closed", "entry_id": "entry",
+                 "stop_id": "stop", "orders": [], "created_at": closed_at,
+                 "closed_at": closed_at, "entry_at": closed_at, "entry_price": 100,
+                 "account_equity": 100.0, "exit_reason": "exchange_flat"}
+        # The later trade is still inside its own grace period, so only the older
+        # execution reaches the gap check and must refuse the estimate.
+        recent = time.time() - 60
+        later = {**older, "id": "d" * 32, "proposal_id": "e" * 32,
+                 "created_at": recent, "closed_at": recent, "entry_at": recent}
+        store.put("execution", older["id"], older)
+        store.put("execution", later["id"], later)
+        engine = Engine(store, Exchange(), {**self.config, "settlement_gap_seconds": 3600})
+        results = engine.settle_pending()
+        self.assertEqual([item["settlement_status"] for item in results],
+                         ["pending_exchange_fills", "pending_exchange_fills"])
+        self.assertIsNone(store.get("trade_result", self.proposal["proposal_id"]))
+        self.assertEqual(len(store.events("settlement_gap")), 1)
+        unresolved = store.events("settlement_gap_unresolved")
+        self.assertEqual(len(unresolved), 1)
+        self.assertIn("later execution", unresolved[0]["payload"]["reason"])
+        store.close()
+
     def test_settlement_retries_even_when_reconciliation_halts(self):
         class Exchange:
             def positions(self):
