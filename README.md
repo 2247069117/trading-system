@@ -44,6 +44,23 @@ The record is sealed in SQLite as `regime/latest` and appears in `scan` output (
 
 The gate is neutral (multiplier 1.0, nothing disabled) when the record is missing, older than `ttl_seconds`, disabled, or unavailable, so a regime data outage cannot block trading. Thresholds live in `state/regime.json` rather than `state/config.json` on purpose: config is part of the registered strategy policy hash, and changing it would invalidate the immutable strategy identity. Inspect the current regime with `python scripts/supervisor.py regime` or `python scripts/regime.py`.
 
+## Isolated grid pilot
+
+`scripts/grid.py` (issue #18) is a separate pilot that runs an exchange-side OKX tradingBot grid. It never places, cancels or resizes a v2 order and never writes v2 execution state; it reads the v2 slot only for mutual exclusion and keeps its own records under the `grid` object kind. Grid margin is accounted separately and does **not** consume the v2 `max_margin_pct` budget.
+
+Policy lives in the tracked `state/grid.json` and ships **disabled**. A real order requires all of: `enabled: true`, `TRADING_GRID_ENABLE_LIVE=YES`, `--confirm`, a fresh `choppy` regime, no active v2 execution, a clear v2 circuit breaker, and pilot capital within `max_capital_usdt` (hard code ceiling 100 USDT). Bounds, the native stop-loss trigger and the grid count are derived deterministically from the live price and instrument tick size.
+
+| command | effect |
+|---|---|
+| `grid.py plan` | dry run: decision plus the exact request body, no exchange write |
+| `grid.py doctor` | policy, connectivity, instrument, regime and pending grids |
+| `grid.py status` | local records plus pending exchange grids |
+| `grid.py open --confirm` | one grid order; the intent is persisted before the request |
+| `grid.py stop --confirm` | stop pending grid(s) with the policy `stopType` |
+| `grid.py sync` | attach exchange algo IDs to local records; never sends an order |
+
+An unknown write result is never retried: the record is marked `unknown`, a `grid_write_unknown` alert is emitted and `sync` reconciles by client ID. A grid failure never sets the v2 circuit breaker, and the regime gate never opens a grid outside the configured `open_regimes`.
+
 ## Contracts and tests
 
 - `scripts/schema.py`: JSON Schema v2 and direction-aware R:R.
@@ -53,6 +70,7 @@ The gate is neutral (multiplier 1.0, nothing disabled) when the record is missin
 - `scripts/market.py`: confirmed-candle validation, ATR percentile, RSI/MACD and signal evidence.
 - `scripts/supervisor.py`: inbox quarantine, TTLs, immutable hashes, review state machine and approval boundary. Ingested `proposals/` and `verdicts/` files are moved to `archive/inbox/YYYYMMDD/<folder>/` after the SQLite marker is written, so the hot inbox no longer grows without bound; the archive path is recorded in the `inbox` marker and event, and quarantined files are archived too rather than left to be re-read.
 - `scripts/regime.py`: deterministic market-regime gate and risk multiplier.
+- `scripts/grid.py`: isolated OKX grid pilot with its own policy, records and safety gates.
 - `scripts/cleanup.py`: dry-run-by-default repository hygiene. It lists (or with `--apply` deletes) untracked agent scratch files matching the ignored patterns and archives mailbox files whose ingest marker already exists.
 - `scripts/executor.py`: idempotent order reconciliation and circuit breakers.
 

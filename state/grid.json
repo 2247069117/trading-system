@@ -1,0 +1,24 @@
+{
+  "enabled": false,
+  "algo_ord_type": "grid",
+  "symbol": "BTC-USDT",
+  "pilot_capital_usdt": 25.0,
+  "max_capital_usdt": 30.0,
+  "grid_num": 20,
+  "run_type": "1",
+  "upper_pct": 0.08,
+  "lower_pct": 0.08,
+  "sl_buffer_pct": 0.02,
+  "lever": 3,
+  "open_regimes": [
+    "choppy"
+  ],
+  "close_regimes": [
+    "trending",
+    "high_volatility"
+  ],
+  "require_v2_flat": true,
+  "stop_type": "1",
+  "max_spread_pct": 0.002,
+  "min_equity_usdt": 50.0
+}

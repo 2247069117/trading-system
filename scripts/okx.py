@@ -63,8 +63,8 @@ class OKX:
     def ticker(self, symbol):
         return self.request("GET", "/api/v5/market/ticker", {"instId": symbol})[0]
 
-    def instruments(self):
-        return self.request("GET", "/api/v5/public/instruments", {"instType": "SWAP"})
+    def instruments(self, inst_type="SWAP"):
+        return self.request("GET", "/api/v5/public/instruments", {"instType": inst_type})
 
     def tickers(self):
         return self.request("GET", "/api/v5/market/tickers", {"instType": "SWAP"})
@@ -153,6 +153,23 @@ class OKX:
 
     def cancel_order(self, symbol, client_id):
         return self.request("POST", "/api/v5/trade/cancel-order", body={"instId": symbol, "clOrdId": client_id}, private=True)
+
+    # --- isolated grid pilot (issue #18); never used by the v2 engine ---
+    def grid_create(self, body):
+        return self.request("POST", "/api/v5/tradingBot/grid/order-algo", body=body, private=True)
+
+    def grid_pending(self, algo_ord_type, inst_id=None):
+        params = {"algoOrdType": algo_ord_type}
+        if inst_id:
+            params["instId"] = inst_id
+        return self.request("GET", "/api/v5/tradingBot/grid/orders-algo-pending", params, private=True)
+
+    def grid_details(self, algo_ord_type, algo_id):
+        return self.request("GET", "/api/v5/tradingBot/grid/orders-algo-details",
+                            {"algoOrdType": algo_ord_type, "algoId": algo_id}, private=True)[0]
+
+    def grid_stop(self, body):
+        return self.request("POST", "/api/v5/tradingBot/grid/stop-order-algo", body=[body], private=True)
 
     def place_stop(self, body):
         return self.request("POST", "/api/v5/trade/order-algo", body=body, private=True)[0]
