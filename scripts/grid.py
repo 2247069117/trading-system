@@ -20,12 +20,13 @@ record is marked `unknown` and `sync` reconciles it by client ID.
 import argparse
 import math
 import os
+import time
 import uuid
 from decimal import ROUND_DOWN, ROUND_UP
 from pathlib import Path
 
 from alert import emit
-from common import ROOT, Store, canonical, load_config, read_json, utcnow
+from common import ROOT, Store, canonical, digest, load_config, read_json, timestamp, utcnow
 from market import quote
 from okx import ExchangeError, OKX, UnknownResult
 from regime import gate_view
@@ -51,7 +52,14 @@ DEFAULT_POLICY = {
     "stop_type": "1",
     "max_spread_pct": 0.002,
     "min_equity_usdt": 50.0,
+    # Advisory strategist overlay (issue #21). Off by default: when disabled a
+    # stored suggestion has no effect at all.
+    "strategist_enabled": False,
+    "strategist_ttl_seconds": 3600,
 }
+# The strategist may only tune these four parameters; every gate stays with the
+# operator policy and is never part of an overlay.
+OVERLAY_FIELDS = ("upper_pct", "lower_pct", "grid_num", "pilot_capital_usdt")
 
 
 def _number(value, key, low, high):
@@ -92,6 +100,11 @@ def validate(value):
         raise ValueError("grid.stop_type must be 1 or 2")
     if not isinstance(value.get("require_v2_flat"), bool):
         raise ValueError("grid.require_v2_flat must be a boolean")
+    if not isinstance(value.get("strategist_enabled"), bool):
+        raise ValueError("grid.strategist_enabled must be a boolean")
+    ttl = value.get("strategist_ttl_seconds")
+    if isinstance(ttl, bool) or not isinstance(ttl, int) or not 60 <= ttl <= 86400:
+        raise ValueError("grid.strategist_ttl_seconds must be an integer between 60 and 86400")
     for key in ("open_regimes", "close_regimes"):
         labels = value.get(key)
         if not isinstance(labels, list) or any(label not in LABELS for label in labels):
@@ -115,6 +128,46 @@ def policy(root=ROOT):
 
 def live_enabled():
     return os.environ.get("TRADING_GRID_ENABLE_LIVE") == "YES"
+
+
+def overlay(store, value, now=None):
+    """Return a fresh strategist overlay, or None when it must not apply."""
+    if not value.get("strategist_enabled"):
+        return None
+    record = store.get("grid_overlay", "latest")
+    if not record:
+        return None
+    if record.get("base_policy_hash") != digest(value):
+        # The operator changed the policy after the suggestion: it is stale.
+        return None
+    now = time.time() if now is None else now
+    try:
+        if now > timestamp(record["expires_at"]):
+            return None
+    except (KeyError, TypeError, ValueError):
+        return None
+    return record
+
+
+def effective_policy(value, record):
+    """Merge a validated overlay over the operator policy for the next order.
+
+    Only OVERLAY_FIELDS can change, the operator capital ceiling is enforced, and
+    an overlay that fails validation is ignored instead of blocking the gate.
+    """
+    if not record:
+        return value, None
+    merged = dict(value)
+    params = record.get("params") or {}
+    for field in OVERLAY_FIELDS:
+        if field in params:
+            merged[field] = params[field]
+    merged["pilot_capital_usdt"] = min(float(merged["pilot_capital_usdt"]),
+                                       float(value["max_capital_usdt"]))
+    try:
+        return validate(merged), record.get("suggestion_id")
+    except ValueError:
+        return value, None
 
 
 def inst_type(value):
@@ -208,13 +261,16 @@ def plan(store, exchange, config, value, now=None):
                 "regime": view, "live_enabled": live_enabled(), "policy_enabled": True}
     state = snapshot_state(store, exchange, config, value, now)
     action, reason = decide(state, value)
+    effective, suggestion_id = effective_policy(value, overlay(store, value, now))
     client_id = uuid.uuid4().hex
     result = {"action": action, "reason": reason, "regime": state["regime"],
               "price": state["price"], "equity": state["equity"],
               "pending_grids": len(state["grids"]), "active_v2": state["active_v2"],
-              "live_enabled": live_enabled(), "policy_enabled": value["enabled"]}
+              "live_enabled": live_enabled(), "policy_enabled": value["enabled"],
+              "suggestion_id": suggestion_id,
+              "effective": {field: effective[field] for field in OVERLAY_FIELDS}}
     if action == "open":
-        result["request"] = build_request(value, state["price"], state["instrument"], client_id)
+        result["request"] = build_request(effective, state["price"], state["instrument"], client_id)
         result["algo_cl_ord_id"] = client_id
     return result
 
@@ -233,7 +289,8 @@ def open_grid(store, exchange, config, value, now=None, confirm=False):
     record = {"id": client_id, "created_at": utcnow(), "state": "requested",
               "symbol": value["symbol"], "algo_ord_type": value["algo_ord_type"],
               "plan": prepared["request"], "policy": value, "regime": prepared["regime"],
-              "capital_usdt": value["pilot_capital_usdt"]}
+              "effective": prepared["effective"], "suggestion_id": prepared["suggestion_id"],
+              "capital_usdt": prepared["effective"]["pilot_capital_usdt"]}
     # Persist the intent before the network request so an unknown result is
     # always reconcilable by client ID.
     store.put("grid", client_id, record)

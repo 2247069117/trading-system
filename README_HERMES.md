@@ -13,4 +13,7 @@ This repository is a risk-controlled workflow, not a standalone exchange client.
 9. Run `python scripts/analytics.py` on a separate schedule. Its learning candidates are read-only recommendations and require backtest plus operator approval before any policy change.
 10. For a registered canary version, run `python scripts/canary.py tick` after each snapshot scan and inspect `python scripts/canary.py status`. Canary positions are virtual, follow the replay/live partial and time-exit rules, and never call private OKX order APIs.
 
+11. Advisory grid strategist (never live by itself): run `python scripts/grid_strategy.py wake` from a monitor-gated cron. Only on `wake: true` wake the model with `scripts/grid_strategist_prompt.md`, then submit its JSON with `grid_strategy.py ingest`. The overlay applies only when `state/grid.json` has `strategist_enabled: true`, and a real order still needs `grid.py open --confirm`.
+12. Advisory strategy maker (never live by itself): run `python scripts/strategist.py wake` once a day. Only on `wake: true` wake the model with `scripts/strategist_prompt.md`, then `ingest` -> `review` -> `stage --version <v>` -> `replay` -> `strategy_registry.py score`; promotion stays operator-only.
+
 For live deployment, set both `TRADING_MODE=live` and `TRADING_ENABLE_LIVE=YES` in the Hermes process environment; the tracked configuration remains `demo`. Keep API keys outside the repository.

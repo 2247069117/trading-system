@@ -156,13 +156,12 @@ class Store:
         self.db.close()
 
 
-def load_config(root=ROOT):
-    config = read_json(Path(root) / "state" / "config.json")
-    mode_override = os.environ.get("TRADING_MODE")
-    if mode_override:
-        if mode_override not in ("demo", "live"):
-            raise ValueError("TRADING_MODE must be demo or live")
-        config["mode"] = mode_override
+def validate_config(config):
+    """Reject a policy configuration that breaks the hard risk ceilings.
+
+    Shared by `load_config` and by candidate staging, so a model-proposed
+    configuration can never exceed the limits the live policy is bound by.
+    """
     if config["version"] != 2 or config["mode"] not in ("demo", "live"):
         raise ValueError("version 2 config and explicit demo/live mode required")
     for key in ("max_risk_pct", "max_margin_pct", "max_notional_pct", "daily_drawdown_pct",
@@ -179,3 +178,13 @@ def load_config(root=ROOT):
     if config["mode"] == "live" and os.environ.get("TRADING_ENABLE_LIVE") != "YES":
         raise ValueError("live mode also requires TRADING_ENABLE_LIVE=YES")
     return config
+
+
+def load_config(root=ROOT):
+    config = read_json(Path(root) / "state" / "config.json")
+    mode_override = os.environ.get("TRADING_MODE")
+    if mode_override:
+        if mode_override not in ("demo", "live"):
+            raise ValueError("TRADING_MODE must be demo or live")
+        config["mode"] = mode_override
+    return validate_config(config)

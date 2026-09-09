@@ -1,0 +1,5 @@
+{
+  "enabled": true,
+  "max_changes": 8,
+  "candidate_ttl_seconds": 604800
+}

@@ -24,10 +24,12 @@ state/analytics/
 !.env.example
 *.log
 proposals/*.json
+candidates/*.json
 verdicts/*.json
 executions/*.json
 archive/*.json
 !proposals/.gitkeep
+!candidates/.gitkeep
 !verdicts/.gitkeep
 !executions/.gitkeep
 !archive/.gitkeep

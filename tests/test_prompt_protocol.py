@@ -1,5 +1,9 @@
+import sys
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
+from common import digest
 
 
 class PromptProtocolTests(unittest.TestCase):
@@ -30,6 +34,34 @@ class PromptProtocolTests(unittest.TestCase):
         self.assertIn("disabled_conditions", prompt)
         self.assertIn("condition_disabled_by_regime", prompt)
         self.assertIn("never inflate `risk_pct`", prompt)
+
+    def test_grid_strategist_prompt_lists_the_contract(self):
+        prompt = (self.scripts / "grid_strategist_prompt.md").read_text(encoding="utf-8")
+        for field in ("suggestion_id", "action", "upper_pct", "lower_pct", "grid_num",
+                      "pilot_capital_usdt", "reasoning", "counter_evidence"):
+            self.assertIn(f"`{field}`", prompt)
+        self.assertIn("grid_strategy.py context", prompt)
+        self.assertIn("grid_strategy.py ingest", prompt)
+        self.assertIn("`hold` is a valid", prompt)
+        self.assertIn("never place, cancel or size", prompt)
+        self.assertIn("--confirm", prompt)
+
+    def test_strategist_prompt_lists_the_contract(self):
+        prompt = (self.scripts / "strategist_prompt.md").read_text(encoding="utf-8")
+        for field in ("candidate_id", "based_on", "changes", "reasoning", "counter_evidence"):
+            self.assertIn(f"`{field}`", prompt)
+        self.assertIn("strategist.py context", prompt)
+        self.assertIn("strategist.py ingest", prompt)
+        self.assertIn("`max_risk_pct`", prompt)
+        self.assertIn("replay -> canary", prompt)
+        self.assertIn("never place an order", prompt)
+
+    def test_advisory_prompts_are_not_part_of_the_strategy_identity(self):
+        # Only proposer_prompt.md is hashed into the registered identity, so these
+        # advisory prompts can change without a strategy_version bump (#19/#22).
+        import supervisor
+        self.assertEqual(supervisor.active_prompt_hash(),
+                         digest((self.scripts / "proposer_prompt.md").read_text(encoding="utf-8")))
 
     def test_verifier_opens_review_before_writing_a_verdict(self):
         prompt = (self.scripts / "verifier_prompt.md").read_text(encoding="utf-8")

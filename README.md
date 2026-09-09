@@ -61,6 +61,30 @@ Policy lives in the tracked `state/grid.json` and ships **disabled**. A real ord
 
 An unknown write result is never retried: the record is marked `unknown`, a `grid_write_unknown` alert is emitted and `sync` reconciles by client ID. A grid failure never sets the v2 circuit breaker, and the regime gate never opens a grid outside the configured `open_regimes`.
 
+## Advisory strategist layers
+
+Two low-frequency, advisory layers sit above the deterministic chains. Neither can place an order, edit `state/config.json`, or change a running execution; both are woken by a cron that first asks a deterministic gate, so idle time costs zero tokens. Their prompt files are hashed into every artifact for traceability but are **not** part of the registered strategy identity, so editing them does not require a `strategy_version` bump.
+
+### Grid Strategist (issue #21)
+
+`scripts/grid_strategy.py` + `scripts/grid_strategist_prompt.md`.
+
+1. `grid_strategy.py wake` runs `grid.plan` and returns `wake: false` unless the deterministic gate is already ready to open a grid; on `wake: true` it returns the full evidence bundle (`context`) so the model needs no exchange tools.
+2. The model writes one `candidates/grid-<id>.json` and submits it with `grid_strategy.py ingest <path>`.
+3. Ingest re-checks the gate, validates the suggestion against the JSON Schema and `grid.validate`, and only then seals an overlay. A suggestion that arrives when the gate is closed is stored as `rejected`, never applied.
+4. `grid.py plan/open` may apply the overlay to the **next** open when `state/grid.json` has `strategist_enabled: true`. Only `upper_pct`, `lower_pct`, `grid_num` and `pilot_capital_usdt` can change; every gate field is untouchable, capital is clamped to `max_capital_usdt`, the overlay expires after `strategist_ttl_seconds`, and any policy change invalidates it. A real order still needs the deterministic gate plus a human `grid.py open --confirm`.
+5. `grid_strategy.py status` shows the live overlay; `grid_strategy.py clear` drops it.
+
+### Strategy Maker (issue #22, form B)
+
+`scripts/strategist.py` + `scripts/strategist_prompt.md`.
+
+1. `strategist.py wake` runs at most once per UTC day (`--force` bypasses) and returns the evidence bundle: analytics, current thresholds, tunable ranges, the regime record, registered versions and recent trade results.
+2. The model writes one `candidates/strategy-<id>.json` and submits it with `strategist.py ingest <path>`. Candidates can only change the keys listed in `context.tunable`; the risk ceilings (`max_risk_pct`, `max_leverage`, `max_margin_pct`, `max_notional_pct`, `daily_drawdown_pct`), `mode` and every identity field are rejected by the schema and by `common.validate_config`.
+3. `strategist.py review <id>` prints the exact config diff and **never writes `state/config.json`**.
+4. `strategist.py stage <id> --version <v>` builds the full candidate configuration, registers it as a `shadow` strategy version and writes the derived config under `state/analytics/candidates/`.
+5. `strategist.py replay <id>` replays sealed snapshots against that exact configuration offline. Promotion remains the operator-only `strategy_registry` path (`shadow -> canary -> active`).
+
 ## Deployment and strategy identity
 
 Any change to `scripts/proposer_prompt.md` (or to `feature_version` or `state/config.json`) changes the immutable strategy identity hash. `strategy_registry.register` refuses to overwrite a registered version, so a prompt change **must** bump `strategy_version` in `state/config.json` in the same commit; otherwise every `Supervisor` process dies at startup with `strategy version is immutable` and the whole cron chain stops (issue #19).
@@ -85,6 +109,8 @@ Unit tests are deployment-independent: they read `tests/fixtures/config.json` an
 - `scripts/supervisor.py`: inbox quarantine, TTLs, immutable hashes, review state machine and approval boundary. Ingested `proposals/` and `verdicts/` files are moved to `archive/inbox/YYYYMMDD/<folder>/` after the SQLite marker is written, so the hot inbox no longer grows without bound; the archive path is recorded in the `inbox` marker and event, and quarantined files are archived too rather than left to be re-read.
 - `scripts/regime.py`: deterministic market-regime gate and risk multiplier.
 - `scripts/grid.py`: isolated OKX grid pilot with its own policy, records and safety gates.
+- `scripts/grid_strategy.py`: advisory grid strategist (wake / context / ingest / overlay).
+- `scripts/strategist.py`: advisory parameter candidate generator feeding replay and the registry.
 - `scripts/cleanup.py`: dry-run-by-default repository hygiene. It lists (or with `--apply` deletes) untracked agent scratch files matching the ignored patterns and archives mailbox files whose ingest marker already exists.
 - `scripts/executor.py`: idempotent order reconciliation and circuit breakers.
 
