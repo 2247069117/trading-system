@@ -216,11 +216,38 @@ class RuntimeInvariantTests(unittest.TestCase):
         self.assertIn("disclaimer", report)
         store.close()
 
-    def test_missing_heartbeat_halts_after_consecutive_failures(self):
+    class FlatExchange:
+        """Exchange stub with a clean, flat account."""
+
+        def __init__(self, _config):
+            pass
+
+        def positions(self):
+            return []
+
+        def pending_orders(self):
+            return []
+
+        def algos(self, symbol=None):
+            return []
+
+    def deploy_config(self, **overrides):
         config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())
+        config.update(overrides)
         (self.root / "state" / "config.json").write_text(json.dumps(config))
-        with patch.dict(os.environ, {"TRADING_ENABLE_LIVE": "YES",
-                                    "TRADING_WATCHDOG_FAILURE_THRESHOLD": "3"}):
+        return config
+
+    def test_missing_heartbeat_with_active_position_halts_after_consecutive_failures(self):
+        self.deploy_config()
+        store = Store(self.root)
+        store.put("execution", "active", {
+            "id": "active", "state": "active", "mode": "demo", "entry_id": "entry",
+            "stop_id": "stop", "orders": [], "plan": {"stop_price": "90"},
+            "proposal": {"symbol": "BTC-USDT-SWAP", "direction": "long"},
+        })
+        store.close()
+        with patch("watchdog.OKX", self.FlatExchange), patch.dict(
+                os.environ, {"TRADING_WATCHDOG_FAILURE_THRESHOLD": "3"}):
             first = run_once(self.root)
             second = run_once(self.root)
             third = run_once(self.root)
@@ -232,11 +259,59 @@ class RuntimeInvariantTests(unittest.TestCase):
         self.assertIsNotNone(store.get("runtime", "halt"))
         store.close()
 
+    def test_flat_stale_heartbeat_does_not_halt(self):
+        self.deploy_config()
+        with patch("watchdog.OKX", self.FlatExchange), patch.dict(
+                os.environ, {"TRADING_WATCHDOG_FAILURE_THRESHOLD": "1"}):
+            result = run_once(self.root)
+            second = run_once(self.root)
+        self.assertFalse(result["halted"])
+        self.assertTrue(result["flat"])
+        self.assertEqual(second["failures"], 2)
+        store = Store(self.root)
+        self.assertIsNone(store.get("runtime", "halt"))
+        store.close()
+
+    def test_stale_heartbeat_auto_clears_when_flat_and_recovered(self):
+        self.deploy_config()
+        save_json(self.root / "state" / "health.json", {"at": utcnow(), "ok": True})
+        store = Store(self.root)
+        store.put("runtime", "halt", {"at": utcnow(), "reason": "stale or failed heartbeat"})
+        store.close()
+        with patch("watchdog.OKX", self.FlatExchange):
+            result = run_once(self.root)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["auto_cleared"]["previous_reason"], "stale or failed heartbeat")
+        store = Store(self.root)
+        self.assertIsNone(store.get("runtime", "halt"))
+        self.assertEqual(len(store.events("halt_auto_cleared")), 1)
+        store.close()
+
+    def test_auto_clear_leaves_non_heartbeat_halts_alone(self):
+        self.deploy_config()
+        save_json(self.root / "state" / "health.json", {"at": utcnow(), "ok": True})
+        store = Store(self.root)
+        store.put("runtime", "halt", {"at": utcnow(), "reason": "orphan exchange order or algo order"})
+        store.close()
+        with patch("watchdog.OKX", self.FlatExchange):
+            result = run_once(self.root)
+        self.assertTrue(result["ok"])
+        self.assertIsNone(result["auto_cleared"])
+        store = Store(self.root)
+        self.assertIsNotNone(store.get("runtime", "halt"))
+        store.close()
+
     def test_watchdog_halt_does_not_wait_for_runtime_lock(self):
-        config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())
-        config["mode"] = "demo"
-        (self.root / "state" / "config.json").write_text(json.dumps(config))
-        with patch.dict(os.environ, {"TRADING_WATCHDOG_FAILURE_THRESHOLD": "1"}):
+        self.deploy_config()
+        store = Store(self.root)
+        store.put("execution", "active", {
+            "id": "active", "state": "active", "mode": "demo", "entry_id": "entry",
+            "stop_id": "stop", "orders": [], "plan": {"stop_price": "90"},
+            "proposal": {"symbol": "BTC-USDT-SWAP", "direction": "long"},
+        })
+        store.close()
+        with patch("watchdog.OKX", self.FlatExchange), patch.dict(
+                os.environ, {"TRADING_WATCHDOG_FAILURE_THRESHOLD": "1"}):
             with state_lock(self.root):
                 result = run_once(self.root)
         self.assertTrue(result["halted"])
@@ -279,7 +354,8 @@ class RuntimeInvariantTests(unittest.TestCase):
         config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())
         config["mode"] = "demo"
         (self.root / "state" / "config.json").write_text(json.dumps(config))
-        old = datetime.fromtimestamp(time.time() - 130, timezone.utc).isoformat()
+        # Base age 180s, doubled to 360s while a position is exposed.
+        old = datetime.fromtimestamp(time.time() - 400, timezone.utc).isoformat()
         save_json(self.root / "state" / "health.json", {"at": old, "ok": True})
         store = Store(self.root)
         store.put("execution", "active", {
@@ -287,9 +363,11 @@ class RuntimeInvariantTests(unittest.TestCase):
             "stop_id": "stop", "orders": [], "proposal": {"symbol": "BTC-USDT-SWAP"},
         })
         store.close()
-        with patch.dict(os.environ, {"TRADING_WATCHDOG_FAILURE_THRESHOLD": "1"}):
+        with patch("watchdog.OKX", self.FlatExchange), patch.dict(
+                os.environ, {"TRADING_WATCHDOG_FAILURE_THRESHOLD": "1"}):
             result = run_once(self.root)
         self.assertTrue(result["halted"])
+        self.assertEqual(result["reason"], "stale or failed heartbeat")
         self.assertEqual(result["failures"], 1)
 
     def test_watchdog_closes_position_when_exchange_stop_is_missing(self):
@@ -890,6 +968,167 @@ class RuntimeInvariantTests(unittest.TestCase):
         self.assertEqual([leg["reason"] for leg in canary_result["exit_legs"]],
                          ["tp1", "time_close"])
         self.assertAlmostEqual(sum(leg["quantity"] for leg in canary_result["exit_legs"]), 1.0)
+        store.close()
+
+    def test_settlement_matches_exchange_native_close_without_client_id(self):
+        class Exchange:
+            def fills(self, symbol, since=None):
+                return [
+                    {"clOrdId": "entry", "ordId": "e1", "side": "buy", "fillSz": "1",
+                     "fillPx": "100", "fee": "-0.1", "ts": "2000"},
+                    {"clOrdId": "algo-trigger-9", "ordId": "x1", "side": "sell",
+                     "fillSz": "1", "fillPx": "110", "fee": "-0.1", "ts": "3000"},
+                ]
+
+            def bills(self, symbol, since=None):
+                return []
+
+        store = Store(self.root)
+        execution = {"id": "c" * 32, "proposal_id": self.proposal["proposal_id"],
+                     "proposal": self.proposal, "entry_id": "entry",
+                     "entry_order": {"ordId": "e1"}, "stop_id": "stop", "orders": [],
+                     "created_at": 1, "entry_at": 1, "entry_price": 100,
+                     "account_equity": 100}
+        result = Engine(store, Exchange(), self.config)._settle(execution)
+        self.assertEqual(result["settlement_status"], "complete")
+        self.assertEqual(result["fill_match"], "symbol_window")
+        self.assertAlmostEqual(result["gross_pnl"], 10.0)
+        self.assertIsNotNone(store.get("trade_result", self.proposal["proposal_id"]))
+        store.close()
+
+    def test_settlement_gap_alerts_and_estimates_from_equity_delta(self):
+        class Exchange:
+            def fills(self, symbol, since=None):
+                return []
+
+            def bills(self, symbol, since=None):
+                return []
+
+            def positions(self):
+                return []
+
+            def account(self):
+                return {"equity": 97.41}
+
+        store = Store(self.root)
+        closed_at = time.time() - 7200
+        execution = {"id": "c" * 32, "proposal_id": self.proposal["proposal_id"],
+                     "proposal": self.proposal, "state": "closed", "entry_id": "entry",
+                     "stop_id": "stop", "orders": [], "created_at": closed_at,
+                     "closed_at": closed_at, "entry_at": closed_at, "entry_price": 100,
+                     "account_equity": 100.0, "exit_reason": "exchange_flat"}
+        store.put("execution", execution["id"], execution)
+        engine = Engine(store, Exchange(), {**self.config, "settlement_gap_seconds": 3600})
+        results = engine.settle_pending()
+        self.assertEqual(results[0]["settlement_status"], "estimated_equity_delta")
+        self.assertTrue(results[0]["estimated"])
+        self.assertAlmostEqual(results[0]["net_pnl"], -2.59)
+        ledger = store.get("trade_result", self.proposal["proposal_id"])
+        self.assertTrue(ledger["estimated"])
+        self.assertEqual(ledger["exit_reason"], "exchange_flat")
+        self.assertEqual(len(store.events("settlement_gap")), 1)
+        self.assertEqual(len(store.events("settlement_estimated")), 1)
+        store.close()
+
+    def test_settlement_retries_even_when_reconciliation_halts(self):
+        class Exchange:
+            def positions(self):
+                return [{"instId": "ETH-USDT-SWAP", "pos": "1"}]
+
+            def pending_orders(self):
+                return []
+
+            def algos(self, symbol=None):
+                return []
+
+            def fills(self, symbol, since=None):
+                return []
+
+            def bills(self, symbol, since=None):
+                return []
+
+            def account(self):
+                raise AssertionError("estimation must not run while a position is open")
+
+        store = Store(self.root)
+        closed_at = time.time() - 7200
+        execution = {"id": "c" * 32, "proposal_id": self.proposal["proposal_id"],
+                     "proposal": self.proposal, "state": "closed", "entry_id": "entry",
+                     "stop_id": "stop", "orders": [], "created_at": closed_at,
+                     "closed_at": closed_at, "entry_at": closed_at, "entry_price": 100,
+                     "account_equity": 100.0, "exit_reason": "exchange_flat"}
+        store.put("execution", execution["id"], execution)
+        engine = Engine(store, Exchange(), {**self.config, "settlement_gap_seconds": 3600})
+        result = engine.tick()
+        self.assertEqual(result["state"], "halted")
+        self.assertEqual(len(store.events("settlement_gap")), 1)
+        self.assertEqual(len(store.events("settlement_gap_unresolved")), 1)
+        self.assertIsNone(store.get("trade_result", self.proposal["proposal_id"]))
+        store.close()
+
+    def test_settlement_gap_stays_pending_inside_the_grace_period(self):
+        class Exchange:
+            def fills(self, symbol, since=None):
+                return []
+
+            def bills(self, symbol, since=None):
+                return []
+
+            def account(self):
+                raise AssertionError("estimation must not run inside the grace period")
+
+        store = Store(self.root)
+        execution = {"id": "c" * 32, "proposal_id": self.proposal["proposal_id"],
+                     "proposal": self.proposal, "state": "closed", "entry_id": "entry",
+                     "stop_id": "stop", "orders": [], "created_at": time.time() - 60,
+                     "closed_at": time.time() - 60, "entry_at": time.time() - 60,
+                     "entry_price": 100, "account_equity": 100.0}
+        store.put("execution", execution["id"], execution)
+        engine = Engine(store, Exchange(), {**self.config, "settlement_gap_seconds": 3600})
+        results = engine.settle_pending()
+        self.assertEqual(results[0]["settlement_status"], "pending_exchange_fills")
+        self.assertIsNone(store.get("trade_result", self.proposal["proposal_id"]))
+        self.assertEqual(store.events("settlement_gap"), [])
+        store.close()
+
+    def test_analytics_separates_estimated_results(self):
+        store = Store(self.root)
+        store.put("trade_result", "r1", {"symbol": "BTC-USDT-SWAP", "direction": "long",
+                                         "strategy_hash": "h", "net_pnl": 2, "estimated": False})
+        store.put("trade_result", "r2", {"symbol": "BTC-USDT-SWAP", "direction": "long",
+                                         "strategy_hash": "h", "net_pnl": -1, "estimated": True,
+                                         "settlement_status": "estimated_equity_delta"})
+        report = summarize(store)
+        self.assertEqual(report["trades"], 2)
+        self.assertEqual(report["estimated_trades"], 1)
+        self.assertEqual(report["fill_backed_trades"], 1)
+        self.assertEqual(report["groups"][0]["estimated_trades"], 1)
+        self.assertEqual(report["groups"][0]["fill_backed_trades"], 1)
+        store.close()
+
+    def test_ingest_archives_processed_mailbox_files(self):
+        class IngestSupervisor(Supervisor):
+            def __init__(self, store):
+                self.store = store
+
+            def submit(self, value):
+                return {"state": "pending"}
+
+            def verdict(self, value):
+                return {"state": "approved"}
+
+        store = Store(self.root)
+        (self.root / "proposals").mkdir(exist_ok=True)
+        (self.root / "verdicts").mkdir(exist_ok=True)
+        (self.root / "proposals" / "p1.json").write_text("{}")
+        (self.root / "verdicts" / "v1.json").write_text("{}")
+        archived = IngestSupervisor(store).ingest()
+        self.assertEqual(sorted(archived), ["archive/inbox/%s/proposals/p1.json" % utcnow()[:10].replace("-", ""),
+                                            "archive/inbox/%s/verdicts/v1.json" % utcnow()[:10].replace("-", "")])
+        self.assertFalse((self.root / "proposals" / "p1.json").exists())
+        self.assertTrue((self.root / "archive" / "inbox" / utcnow()[:10].replace("-", "")
+                         / "proposals" / "p1.json").exists())
+        self.assertIsNotNone(store.get("inbox", "proposals/p1.json"))
         store.close()
 
 

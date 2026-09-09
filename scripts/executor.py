@@ -1,8 +1,10 @@
 """Deterministic single-position engine; call tick under common.state_lock."""
 import math
+import os
 import time
 import uuid
 
+from alert import emit
 from common import digest, timestamp, utcnow
 from market import quote
 from okx import ExchangeError
@@ -97,11 +99,12 @@ class Engine:
         if self.drawdown(account):
             raise ValueError("daily drawdown halt")
         ticker = self.exchange.ticker(p["symbol"])
-        gate = evaluate(p, float(ticker["last"]), self.config, snapshot)
+        regime = self.store.get("regime", "latest")
+        gate = evaluate(p, float(ticker["last"]), self.config, snapshot, regime=regime)
         if not gate["ok"]:
             raise ValueError("pre-entry gate: " + ",".join(gate["errors"]))
         instrument = next(i for i in self.exchange.instruments() if i["instId"] == p["symbol"])
-        plan = size_order(p, ticker, instrument, account, self.config)
+        plan = size_order(p, ticker, instrument, account, self.config, regime=regime)
         self.exchange.set_leverage(p["symbol"], p["leverage"])
         e = {"id": uuid.uuid4().hex, "proposal_id": p["proposal_id"], "proposal": p,
              "state": "entry_requested", "mode": self.config["mode"], "plan": plan,
@@ -248,6 +251,53 @@ class Engine:
         execution["mfe_pct"] = max(execution.get("mfe_pct", 0.0), move)
         execution["mae_pct"] = min(execution.get("mae_pct", 0.0), move)
 
+    @staticmethod
+    def _aggregate_fills(fills, execution, entry_ids, entry_ord_ids, exit_ids, exit_ord_ids, window=None):
+        entry_side = "buy" if execution["proposal"]["direction"] == "long" else "sell"
+        totals = {"entry_qty": 0.0, "entry_notional": 0.0, "exit_qty": 0.0,
+                  "exit_notional": 0.0, "fees": 0.0, "matched": 0}
+        for fill in fills:
+            known = (fill.get("clOrdId") in entry_ids | exit_ids
+                     or fill.get("ordId") in entry_ord_ids | exit_ord_ids)
+            if not known:
+                # Fallback for the exchange_flat branch (issue #17): the account is
+                # dedicated to one position, so any fill of this symbol inside the
+                # execution window belongs to it. This covers exchange-native stop
+                # triggers and closes whose client ID was never persisted.
+                if window is None or not window[0] <= int(fill.get("ts") or 0) <= window[1]:
+                    continue
+            qty, price = float(fill.get("fillSz") or 0), float(fill.get("fillPx") or 0)
+            if qty <= 0 or price <= 0:
+                continue
+            totals["matched"] += 1
+            totals["fees"] += float(fill.get("fee") or 0)
+            if fill.get("side") == entry_side:
+                totals["entry_qty"] += qty
+                totals["entry_notional"] += qty * price
+            else:
+                totals["exit_qty"] += qty
+                totals["exit_notional"] += qty * price
+        return totals
+
+    @staticmethod
+    def _fills_complete(totals):
+        return totals["entry_qty"] > 0 and math.isclose(
+            totals["exit_qty"], totals["entry_qty"], rel_tol=1e-9, abs_tol=1e-12)
+
+    def _fill_window(self, execution):
+        """Millisecond window in which this execution owned the dedicated account."""
+        start = int(float(execution.get("entry_at", execution["created_at"])) * 1000) - 1000
+        end = int(float(execution.get("closed_at") or time.time()) * 1000) + 1000
+        created = float(execution.get("created_at") or 0)
+        symbol = execution.get("proposal", {}).get("symbol")
+        later = [float(other.get("created_at") or 0) for other in self.store.all("execution")
+                 if other.get("id") != execution.get("id")
+                 and other.get("proposal", {}).get("symbol") == symbol
+                 and float(other.get("created_at") or 0) > created]
+        if later:
+            end = min(end, int(min(later) * 1000) - 1000)
+        return start, end
+
     def _settle(self, execution):
         """Build an immutable result record from exchange fills and funding bills."""
         proposal_id = execution["proposal_id"]
@@ -269,21 +319,20 @@ class Engine:
             fills = []
             fill_error = str(exc)
             self.store.event("settlement_warning", {"proposal_id": proposal_id, "reason": fill_error})
-        entry_side = "buy" if execution["proposal"]["direction"] == "long" else "sell"
-        entry_qty = entry_notional = exit_qty = exit_notional = fees = 0.0
-        for fill in fills:
-            if fill.get("clOrdId") not in entry_ids | exit_ids and fill.get("ordId") not in entry_ord_ids | exit_ord_ids:
-                continue
-            qty, price = float(fill.get("fillSz") or 0), float(fill.get("fillPx") or 0)
-            if qty <= 0 or price <= 0:
-                continue
-            fees += float(fill.get("fee") or 0)
-            if fill.get("side") == entry_side:
-                entry_qty += qty
-                entry_notional += qty * price
+        strict = self._aggregate_fills(fills, execution, entry_ids, entry_ord_ids, exit_ids, exit_ord_ids)
+        if self._fills_complete(strict):
+            totals, fill_match = strict, "client_ids"
+        else:
+            relaxed = self._aggregate_fills(fills, execution, entry_ids, entry_ord_ids,
+                                            exit_ids, exit_ord_ids, self._fill_window(execution))
+            if self._fills_complete(relaxed):
+                totals, fill_match = relaxed, "symbol_window"
             else:
-                exit_qty += qty
-                exit_notional += qty * price
+                totals = relaxed if relaxed["matched"] > strict["matched"] else strict
+                fill_match = "unmatched"
+        entry_qty, entry_notional = totals["entry_qty"], totals["entry_notional"]
+        exit_qty, exit_notional = totals["exit_qty"], totals["exit_notional"]
+        fees = totals["fees"]
         funding = 0.0
         try:
             for bill in self.exchange.bills(symbol, since=int(execution.get("entry_at", execution["created_at"])*1000)-1000):
@@ -297,8 +346,7 @@ class Engine:
         net = gross + fees + funding
         equity = float(execution.get("account_equity") or 0)
         strategy_id, strategy_version, strategy_hash = self._strategy_metadata(execution)
-        complete = entry_qty > 0 and math.isclose(exit_qty, entry_qty,
-                                                  rel_tol=1e-9, abs_tol=1e-12)
+        complete = self._fills_complete(totals)
         if complete:
             settlement_status = "complete"
         elif entry_qty > 0:
@@ -317,27 +365,121 @@ class Engine:
                   "net_pnl_pct": net/equity if equity else None, "mfe_pct": execution.get("mfe_pct", 0.0),
                   "mae_pct": execution.get("mae_pct", 0.0), "exit_reason": execution.get("exit_reason", "unknown"),
                   "closed_at": utcnow(), "settlement_status": settlement_status,
-                  "settlement_error": fill_error}
+                  "settlement_error": fill_error, "fill_match": fill_match, "estimated": False}
         if complete:
             self.store.put("trade_result", proposal_id, result, immutable=True)
         return result
 
+    def settlement_gap_seconds(self):
+        raw = os.environ.get("TRADING_SETTLEMENT_GAP_SECONDS")
+        if raw is None:
+            value = float(self.config.get("settlement_gap_seconds", 3600))
+        else:
+            try:
+                value = float(raw)
+            except ValueError as exc:
+                raise ValueError("TRADING_SETTLEMENT_GAP_SECONDS must be a number") from exc
+        if not 60 <= value <= 86400:
+            raise ValueError("TRADING_SETTLEMENT_GAP_SECONDS must be between 60 and 86400")
+        return value
+
+    def _estimate_settlement(self, execution, pending):
+        """Last-resort ledger entry from the flat account's equity delta (issue #17).
+
+        The dedicated account holds at most this one position, so the equity change
+        between entry and the first flat observation is the trade result. The record
+        is flagged `estimated` so analytics can separate it from exchange-fill
+        evidence; it never replaces a complete fill-based result.
+        """
+        proposal_id = execution["proposal_id"]
+        existing = self.store.get("trade_result", proposal_id)
+        if existing:
+            return existing
+        try:
+            # The equity delta only equals the trade result while the dedicated
+            # account is flat; an open position would fold unrealized PnL into it.
+            if self.exchange.positions():
+                self.store.event("settlement_gap_unresolved",
+                                 {"proposal_id": proposal_id, "reason": "exchange position still open"})
+                return None
+            equity = float(self.exchange.account()["equity"])
+        except Exception as exc:
+            self.store.event("settlement_gap_unresolved",
+                             {"proposal_id": proposal_id, "reason": str(exc)[:300]})
+            return None
+        base = float(execution.get("account_equity") or 0)
+        if base <= 0 or not math.isfinite(equity) or equity <= 0:
+            return None
+        fees = float(pending.get("fees") or 0)
+        funding = float(pending.get("funding") or 0)
+        net = equity - base
+        strategy_id, strategy_version, strategy_hash = self._strategy_metadata(execution)
+        result = {"schema_version": 2, "proposal_id": proposal_id, "execution_id": execution["id"],
+                  "strategy_id": strategy_id, "strategy_version": strategy_version,
+                  "strategy_hash": strategy_hash, "symbol": execution["proposal"]["symbol"],
+                  "direction": execution["proposal"]["direction"],
+                  "entry_qty": pending.get("entry_qty"), "exit_qty": pending.get("exit_qty"),
+                  "avg_entry_price": pending.get("avg_entry_price") or float(execution.get("entry_price") or 0),
+                  "gross_pnl": net - fees - funding, "fees": fees, "funding": funding,
+                  "net_pnl": net, "net_pnl_pct": net/base,
+                  "mfe_pct": execution.get("mfe_pct", 0.0), "mae_pct": execution.get("mae_pct", 0.0),
+                  "exit_reason": execution.get("exit_reason", "unknown"), "closed_at": utcnow(),
+                  "settlement_status": "estimated_equity_delta", "settlement_method": "equity_delta",
+                  "settlement_error": pending.get("settlement_error"),
+                  "pending_settlement_status": pending.get("settlement_status"),
+                  "fill_match": pending.get("fill_match"), "estimated": True,
+                  "equity_at_entry": base, "equity_at_settlement": equity}
+        self.store.put("trade_result", proposal_id, result, immutable=True)
+        self.store.event("settlement_estimated", result)
+        return result
+
     def settle_pending(self):
-        """Retry fill/bill collection without reopening a closed position."""
+        """Retry fill/bill collection without reopening a closed position.
+
+        A closed execution that still has no ledger entry after the grace period
+        raises an alert and falls back to the equity-delta estimate (issue #17);
+        the gap was previously silent.
+        """
         results = []
+        gap = self.settlement_gap_seconds()
+        now = time.time()
         for execution in self.store.all("execution"):
-            if execution.get("state") == "closed" and not self.store.get("trade_result", execution["proposal_id"]):
-                result = self._settle(execution)
-                if result["settlement_status"] == "complete":
-                    execution["settlement"] = result
-                    self.save(execution)
-                results.append(result)
+            if execution.get("state") != "closed":
+                continue
+            proposal_id = execution["proposal_id"]
+            if self.store.get("trade_result", proposal_id):
+                continue
+            result = self._settle(execution)
+            if result["settlement_status"] == "complete":
+                execution["settlement"] = result
+                self.save(execution)
+            else:
+                age = now - float(execution.get("closed_at") or execution.get("created_at") or now)
+                if age >= gap:
+                    gap_details = {"proposal_id": proposal_id, "execution_id": execution["id"],
+                                   "age_seconds": round(age, 1),
+                                   "settlement_status": result["settlement_status"],
+                                   "fill_match": result.get("fill_match"),
+                                   "settlement_error": result.get("settlement_error")}
+                    self.store.event("settlement_gap", gap_details)
+                    emit(self.store, "critical", "settlement_gap",
+                         "closed execution has no settled trade_result", gap_details)
+                    estimated = self._estimate_settlement(execution, result)
+                    if estimated:
+                        execution["settlement"] = estimated
+                        self.save(execution)
+                        result = estimated
+            results.append(result)
         return results
 
     def tick(self):
-        if not self.reconcile_account():
-            return {"state": "halted", "halt": self.store.get("runtime", "halt")}
+        # Reconciliation still fails closed first, but ledger retries are read-only
+        # and must not be skipped when the tick halts: otherwise a closed execution
+        # can stay unaccounted for as long as orphan state persists (issue #17).
+        reconciled = self.reconcile_account()
         self.settle_pending()
+        if not reconciled:
+            return {"state": "halted", "halt": self.store.get("runtime", "halt")}
         e = self.active()
         if not e:
             return {"state": "idle", "halt": self.store.get("runtime", "halt")}

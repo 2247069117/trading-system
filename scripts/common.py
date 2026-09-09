@@ -130,6 +130,11 @@ class Store:
     def all(self, kind):
         return [decode(r[0]) for r in self.db.execute("SELECT payload FROM objects WHERE kind=? ORDER BY rowid", (kind,))]
 
+    def remove(self, kind, key):
+        """Delete one object. Used only for explicit operator or watchdog clears."""
+        with self.db:
+            self.db.execute("DELETE FROM objects WHERE kind=? AND id=?", (kind, key))
+
     def events(self, kind=None, limit=None):
         sql = "SELECT seq,at,kind,payload FROM events"
         args = []

@@ -25,6 +25,12 @@ class PromptProtocolTests(unittest.TestCase):
         self.assertIn("weak >= 3.0", prompt)
         self.assertIn("Always calculate R:R to **tp1**; NEVER use tp2", prompt)
 
+    def test_proposer_respects_the_regime_gate(self):
+        prompt = (self.scripts / "proposer_prompt.md").read_text(encoding="utf-8")
+        self.assertIn("disabled_conditions", prompt)
+        self.assertIn("condition_disabled_by_regime", prompt)
+        self.assertIn("never inflate `risk_pct`", prompt)
+
     def test_verifier_opens_review_before_writing_a_verdict(self):
         prompt = (self.scripts / "verifier_prompt.md").read_text(encoding="utf-8")
         review = prompt.index("python scripts/supervisor.py review <proposal_id>")

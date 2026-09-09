@@ -10,9 +10,13 @@ The tracked default is `demo`. A live deployment must set both `TRADING_MODE=liv
 2. Hermes proposer reads a snapshot and writes one v2 proposal JSON into `proposals/`; `supervisor ingest` imports it into SQLite exactly once.
 3. `scripts/verifier_monitor.py` reads SQLite and wakes Hermes for pending IDs. The verifier calls `review <proposal_id>`, independently fetches data, then writes a v2 verdict. A pass is accepted only with the original SHA-256 hash and review ID.
 4. `python scripts/supervisor.py verdict verdict.json` promotes a valid pass to `approved`; `tick` atomically claims the single execution slot and starts the deterministic executor.
-5. `python scripts/supervisor.py run` continuously reconciles OKX by client order ID, maintains reduce-only stops, handles partial fills/time stops, and records append-only events in `state/runtime.sqlite3`. Its process heartbeat is refreshed independently of the serialized trading tick. Run `python scripts/watchdog.py --run` as a separate Hermes process; it checks heartbeat age, SQLite-backed execution state, exchange orphan state, and the actual exchange-native stop protecting an active position. If protection is missing, the watchdog acquires the trading lock, checks again, then submits one deterministic reduce-only close. Transient heartbeat and transport failures halt after 3 consecutive checks by default; set `TRADING_WATCHDOG_FAILURE_THRESHOLD` to an integer from 1 to 10 to adjust this. Heartbeat age gets a bounded 2x grace period while an execution is active. Confirmed orphan or unprotected state fails closed.
+5. `python scripts/supervisor.py run` continuously reconciles OKX by client order ID, maintains reduce-only stops, handles partial fills/time stops, and records append-only events in `state/runtime.sqlite3`. Its process heartbeat is refreshed independently of the serialized trading tick. Run `python scripts/watchdog.py --run` as a separate Hermes process; it checks heartbeat age, SQLite-backed execution state, exchange orphan state, and the actual exchange-native stop protecting an active position. If protection is missing, the watchdog acquires the trading lock, checks again, then submits one deterministic reduce-only close. Transport failures halt after 3 consecutive checks by default; set `TRADING_WATCHDOG_FAILURE_THRESHOLD` to an integer from 1 to 10 to adjust this.
 
-Each tick first checks for orphan positions, pending orders or algo orders. A closed execution is settled from OKX fills and funding bills; the immutable ledger is written only after both entry fills and the full matching exit quantity are present. Missing entry or exit fills remain pending and are retried without reopening the position.
+  Heartbeat policy (issue #14): the base age limit is 180 seconds (`TRADING_WATCHDOG_MAX_AGE_SECONDS`, 30-3600), which covers the observed 110-120 second Hermes cron scheduling latency, and it is doubled while a position is exposed. With no active position a late heartbeat has no protection object, so the watchdog records the failure and alerts but does **not** halt; when the heartbeat is fresh again, the account is flat and reconciliation is clean, a halt whose reason is exactly `missing heartbeat` or `stale or failed heartbeat` is cleared automatically and recorded as `halt_auto_cleared`. Every other halt still requires an operator (`python scripts/supervisor.py clear`). Confirmed orphan or unprotected state still fails closed.
+
+Each tick first checks for orphan positions, pending orders or algo orders. A closed execution is settled from OKX fills and funding bills; the immutable ledger is written only after both entry fills and the full matching exit quantity are present. Missing entry or exit fills remain pending and are retried without reopening the position. Fills are matched first by stored client/order IDs; if that is incomplete, the dedicated single-position account allows a second pass over fills of that symbol inside the execution window, which covers exchange-native stop triggers and closes whose client ID was never persisted (the `exchange_flat` branch of issue #17).
+
+Settlement gaps are no longer silent: when a closed execution still has no ledger entry after `TRADING_SETTLEMENT_GAP_SECONDS` (default 3600), the engine emits a `settlement_gap` alert plus an audit event and writes a clearly flagged fallback result (`settlement_status: estimated_equity_delta`, `estimated: true`) from the flat account's equity delta, so analytics keeps a complete sample. Estimated rows are counted separately (`estimated_trades`) and never become parameter candidates, which still require at least 20 fill-backed trades.
 
 No model may place, cancel or modify an order. Emergency closes are deterministic reduce-only closes; model dual-sign approval is not used for a protective action. `scripts/emergency_detector.py` is a compatibility wrapper that delegates to `supervisor tick`; it does not require an `okx` CLI.
 
@@ -26,6 +30,20 @@ For a new version, first register its immutable hashes with `strategy_registry.p
 
 Run `python scripts/canary.py tick` after each snapshot scan. A registered `canary` strategy receives virtual positions using the same TP1 reduction, TP2, stop, emergency, 24h reduction, 48h close and cost rules as replay/live execution, but no exchange orders. Inspect `python scripts/canary.py status`; canary results remain separate from live `trade_result` records.
 
+## Market regime gate
+
+`scripts/regime.py` implements issue #15 form A: a deterministic, token-free regime assessment computed before each scan. It reads confirmed 1h candles and the current funding rate for the reference symbols in the tracked `state/regime.json` and derives a 14-day ATR percentile, a 24-hour trend slope and a funding extreme flag. The most defensive label of the reference set wins:
+
+| label | condition | risk multiplier | disabled templates |
+|---|---|---|---|
+| `high_volatility` | ATR rank >= `atr_rank_high` or `abs(funding) >= funding_extreme_pct` | 0.5 | none |
+| `choppy` | neither extreme, `abs(slope) < trend_slope_pct` | 0.75 | `B` (4h breakout) |
+| `trending` | `abs(slope) >= trend_slope_pct` | 1.0 | none |
+
+The record is sealed in SQLite as `regime/latest` and appears in `scan` output (top level and on every snapshot), so the proposer can skip a disabled template instead of spending tokens on it. The risk gate consumes it in `risk_gate.evaluate` and `size_order`: the multiplier scales the `risk_pct` ceiling and the position budget, a disabled condition is rejected with `condition_disabled_by_regime`, and the gate result embeds the exact regime view that was applied. Regime never raises a limit above `state/config.json` and never places, cancels or sizes an order itself.
+
+The gate is neutral (multiplier 1.0, nothing disabled) when the record is missing, older than `ttl_seconds`, disabled, or unavailable, so a regime data outage cannot block trading. Thresholds live in `state/regime.json` rather than `state/config.json` on purpose: config is part of the registered strategy policy hash, and changing it would invalidate the immutable strategy identity. Inspect the current regime with `python scripts/supervisor.py regime` or `python scripts/regime.py`.
+
 ## Contracts and tests
 
 - `scripts/schema.py`: JSON Schema v2 and direction-aware R:R.
@@ -33,7 +51,9 @@ Run `python scripts/canary.py tick` after each snapshot scan. A registered `cana
 - The configured `symbols` list is a candidate pool. Each scan dynamically removes contracts whose exchange minimum order exceeds the current `max_notional_pct` equity cap; the risk ceiling and allow-list rules remain unchanged.
 - `scripts/okx.py`: REST adapter with demo/live credential separation and unknown-write-result handling.
 - `scripts/market.py`: confirmed-candle validation, ATR percentile, RSI/MACD and signal evidence.
-- `scripts/supervisor.py`: inbox quarantine, TTLs, immutable hashes, review state machine and approval boundary.
+- `scripts/supervisor.py`: inbox quarantine, TTLs, immutable hashes, review state machine and approval boundary. Ingested `proposals/` and `verdicts/` files are moved to `archive/inbox/YYYYMMDD/<folder>/` after the SQLite marker is written, so the hot inbox no longer grows without bound; the archive path is recorded in the `inbox` marker and event, and quarantined files are archived too rather than left to be re-read.
+- `scripts/regime.py`: deterministic market-regime gate and risk multiplier.
+- `scripts/cleanup.py`: dry-run-by-default repository hygiene. It lists (or with `--apply` deletes) untracked agent scratch files matching the ignored patterns and archives mailbox files whose ingest marker already exists.
 - `scripts/executor.py`: idempotent order reconciliation and circuit breakers.
 
 Run `python -m unittest discover -s tests -v` before deployment. Start with paper trading and verify fills, stops, partial fills, restarts, API outages and daily drawdown handling before changing to live mode.

@@ -5,6 +5,7 @@ from decimal import Decimal, ROUND_DOWN, ROUND_UP
 
 from common import timestamp
 from market import quote, signal
+from regime import gate_view
 from schema import PROPOSAL, calculate_rr, validate
 
 
@@ -36,9 +37,12 @@ def instrument_valid(instrument, config):
             and instrument.get("ctValCcy") == instrument["instId"].split("-")[0])
 
 
-def evaluate(proposal, current_price=None, config=None, snapshot=None, now=None):
+def evaluate(proposal, current_price=None, config=None, snapshot=None, now=None, regime=None):
     errors = []
     now = time.time() if now is None else now
+    # The regime gate only scales risk and removes entry templates; it can never
+    # raise a limit above the configured ceiling (issue #15).
+    view = gate_view(regime, now)
     config = config or {"symbols": [proposal.get("symbol")], "max_leverage": 3, "max_risk_pct": .005,
                         "taker_fee_pct": .0006, "funding_reserve_pct": .002,
                         "allow_weak_signals": False, "proposal_ttl_seconds": 900, "snapshot_ttl_seconds": 300}
@@ -52,9 +56,12 @@ def evaluate(proposal, current_price=None, config=None, snapshot=None, now=None)
         errors.append("symbol_not_allowed")
     if proposal["leverage"] > config["max_leverage"]:
         errors.append("leverage_exceeded")
-    risk_limit = min(config["max_risk_pct"], {"strong": .005, "medium": .003, "weak": .0015}[proposal["signal_strength"]])
+    risk_limit = (min(config["max_risk_pct"], {"strong": .005, "medium": .003, "weak": .0015}[proposal["signal_strength"]])
+                  * view["risk_multiplier"])
     if proposal["risk_pct"] > risk_limit:
         errors.append("risk_budget_exceeded")
+    if proposal["condition"] in view["disabled_conditions"]:
+        errors.append("condition_disabled_by_regime")
     age = now - timestamp(proposal["created_at"])
     if age < -5 or age >= config["proposal_ttl_seconds"]:
         errors.append("stale_or_future_proposal")
@@ -88,12 +95,13 @@ def evaluate(proposal, current_price=None, config=None, snapshot=None, now=None)
             errors.append("signal_overstated")
         if snapshot["funding"] * (1 if long else -1) > .0001:
             errors.append("funding_extreme")
-    return {"ok": not errors, "errors": errors, "calculated_rr": rr}
+    return {"ok": not errors, "errors": errors, "calculated_rr": rr, "regime": view}
 
 
-def size_order(proposal, ticker, instrument, account, config):
+def size_order(proposal, ticker, instrument, account, config, regime=None):
     if not instrument_valid(instrument, config):
         raise ValueError("instrument is not a live allow-listed linear USDT swap")
+    view = gate_view(regime)
     bid, ask, _ = quote(ticker, config)
     long = proposal["direction"] == "long"
     tick, lot = dec(instrument["tickSz"]), dec(instrument["lotSz"])
@@ -106,7 +114,7 @@ def size_order(proposal, ticker, instrument, account, config):
     for key in ("stop_loss", "tp1", "tp2"):
         if dec(proposal[key]) % tick:
             raise ValueError("price is not a multiple of tickSz: " + key)
-    gate = evaluate(proposal, float(entry), config)
+    gate = evaluate(proposal, float(entry), config, regime=regime)
     if not gate["ok"]:
         raise ValueError("entry recheck: " + ",".join(gate["errors"]))
     risk_per_coin = (abs(entry-dec(proposal["stop_loss"]))
@@ -114,7 +122,7 @@ def size_order(proposal, ticker, instrument, account, config):
     equity, available = dec(account["equity"]), dec(account["available"])
     if min(equity, available) <= 0:
         raise ValueError("no available equity")
-    budget = equity*dec(proposal["risk_pct"])
+    budget = equity*dec(proposal["risk_pct"])*dec(view["risk_multiplier"])
     contracts = min(budget/(risk_per_coin*contract),
                     equity*dec(config["max_notional_pct"])/(entry*contract),
                     equity*dec(config["max_margin_pct"])*dec(proposal["leverage"])/(entry*contract),

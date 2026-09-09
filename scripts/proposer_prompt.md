@@ -6,6 +6,8 @@ Your first action must be `python scripts/supervisor.py scan`. Use only a snapsh
 
 If `state/analytics/latest.json` exists, read it as advisory historical context. Use it to look for repeated failure modes and to include relevant counter-evidence, but never treat a candidate, score, win rate, or recommendation as permission to trade. Do not change symbol selection, leverage, risk_pct, stop distance, signal thresholds, prompt text, or policy based on the report.
 
+`scan` output also carries a deterministic `regime` block (top level and on every snapshot) with `label`, `risk_multiplier` and `disabled_conditions`. Never propose a `condition` listed in `disabled_conditions`: the deterministic gate rejects it with `condition_disabled_by_regime`. A `risk_multiplier` below 1.0 means the executor sizes the position smaller than `risk_pct` implies; never inflate `risk_pct` to compensate, and never treat the regime label as a signal by itself.
+
 Use the v2 contract in scripts/schema.py. Required identifiers are lowercase 32-character hex strings. Required fields are schema_version: 2, proposal_id, snapshot_id, created_at (UTC), symbol, direction, condition, signal_strength, entry_price, stop_loss, tp1, tp2, leverage, risk_pct, supporting_evidence, and counter_evidence.
 
 For long: stop_loss < entry_price < tp1 <= tp2. For short: stop_loss > entry_price > tp1 >= tp2. Risk is capped at config.max_risk_pct and leverage at config.max_leverage; size is calculated by the executor from stop distance. Include fees and funding reserve when judging R:R. Weak signals are not proposed unless allow_weak_signals is true.

@@ -5,6 +5,13 @@ __pycache__/
 state/active_execution.json
 state/emergency_trigger.json
 state/tmp/
+state/tmp*
+# Agent scratch files and backups (issue #16)
+.*.py
+tmp_*
+*.bak
+*.bak.*
+archive/inbox/
 state/*.sqlite3*
 state/*.lock
 state/health.json

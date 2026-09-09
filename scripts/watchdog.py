@@ -12,6 +12,33 @@ from executor import Engine
 from okx import OKX
 
 
+# Halts that only mean "the supervisor heartbeat was late". These are safe to
+# clear automatically once the heartbeat is fresh, the account is flat and the
+# exchange state is clean; every other halt stays fail-closed for an operator.
+HEARTBEAT_HALTS = {"missing heartbeat", "stale or failed heartbeat"}
+
+
+def max_age_seconds(config, active):
+    """Heartbeat age limit, doubled while a position is exposed.
+
+    Hermes cron has 1-minute granularity but in practice fires a tick every
+    110-120 seconds, so the old 60-second base age produced repeated false halts
+    and protective closes (issue #14). The base defaults to 180 seconds and can
+    be pinned with TRADING_WATCHDOG_MAX_AGE_SECONDS.
+    """
+    raw = os.environ.get("TRADING_WATCHDOG_MAX_AGE_SECONDS")
+    if raw is None:
+        base = max(180, int(config["poll_seconds"]) * 4)
+    else:
+        try:
+            base = int(raw)
+        except ValueError as exc:
+            raise ValueError("TRADING_WATCHDOG_MAX_AGE_SECONDS must be an integer") from exc
+        if not 30 <= base <= 3600:
+            raise ValueError("TRADING_WATCHDOG_MAX_AGE_SECONDS must be between 30 and 3600")
+    return base * (2 if active else 1), base
+
+
 def failure_threshold():
     try:
         value = int(os.environ.get("TRADING_WATCHDOG_FAILURE_THRESHOLD", "3"))
@@ -81,21 +108,30 @@ def run_once(root=ROOT):
         except (KeyError, TypeError, ValueError) as exc:
             heartbeat_age = None
             heartbeat_error = str(exc)[:300]
-        base_max_age = max(60, int(config["poll_seconds"]) * 4)
-        max_age = base_max_age * (2 if active else 1)
+        max_age, base_max_age = max_age_seconds(config, active)
         heartbeat_failure = None
         if health is None or heartbeat_age is None or heartbeat_age > max_age or health.get("ok") is False:
             reason = "missing heartbeat" if health is None else "stale or failed heartbeat"
-            heartbeat_failure = transient_failure(
-                store, root, config, "heartbeat", "supervisor_heartbeat", reason,
-                {"age_seconds": heartbeat_age, "max_age_seconds": max_age,
-                 "base_max_age_seconds": base_max_age,
-                 "active_execution": active["id"] if active else None,
-                 "error": heartbeat_error})
-            # An active exchange position still needs an independent protection
-            # check when the supervisor heartbeat is stale or missing.
-            if not active:
-                return heartbeat_failure
+            details = {"age_seconds": heartbeat_age, "max_age_seconds": max_age,
+                       "base_max_age_seconds": base_max_age,
+                       "active_execution": active["id"] if active else None,
+                       "error": heartbeat_error}
+            if active:
+                heartbeat_failure = transient_failure(
+                    store, root, config, "heartbeat", "supervisor_heartbeat", reason, details)
+            else:
+                # A flat account has no protection object, so a late heartbeat has
+                # no protective meaning. Halting here only stops the system and
+                # needs manual recovery (issue #14). Keep the streak and alert, but
+                # continue to reconciliation so a stale halt can auto-clear.
+                record = record_failure(store, "heartbeat", reason, details)
+                emit(store, "warning", "supervisor_heartbeat_stale_flat",
+                     reason + "; no active position, protective halt not required",
+                     {**details, "consecutive_failures": record["count"],
+                      "failure_threshold": failure_threshold()})
+                heartbeat_failure = {"ok": False, "reason": reason, "failures": record["count"],
+                                     "threshold": failure_threshold(), "grace_remaining": 0,
+                                     "halted": False, "flat": True}
         else:
             clear_failure(store, "heartbeat")
         exchange = OKX(config)
@@ -110,6 +146,18 @@ def run_once(root=ROOT):
             emit(store, "critical", "orphan_state", "exchange state does not match local execution")
             return {"ok": False, "reason": "orphan_state"}
         active = engine.active()
+        auto_cleared = None
+        halt = store.get("runtime", "halt")
+        if heartbeat_failure is None and not active and halt and halt.get("reason") in HEARTBEAT_HALTS:
+            # Heartbeat is fresh, the account is flat and reconciliation is clean:
+            # a late-heartbeat halt has no protective meaning any more, so clear it
+            # without waiting for an operator (issue #14 item c).
+            store.remove("runtime", "halt")
+            auto_cleared = {"previous_reason": halt.get("reason"), "halted_at": halt.get("at"),
+                            "cleared_at": utcnow(), "heartbeat_age": heartbeat_age}
+            store.event("halt_auto_cleared", auto_cleared)
+            emit(store, "warning", "halt_auto_cleared",
+                 "late-heartbeat halt cleared automatically after recovery", auto_cleared)
         protection = None
         if active:
             size = engine._position(active)
@@ -151,10 +199,11 @@ def run_once(root=ROOT):
             engine.halt("execution mode differs from policy")
             return {"ok": False, "reason": "mode_mismatch"}
         if heartbeat_failure:
-            return heartbeat_failure
+            return {**heartbeat_failure, "active": active["id"] if active else None,
+                    "halt": store.get("runtime", "halt"), "auto_cleared": auto_cleared}
         return {"ok": True, "heartbeat_age": heartbeat_age,
                 "active": active["id"] if active else None, "protection": protection,
-                "halt": store.get("runtime", "halt")}
+                "halt": store.get("runtime", "halt"), "auto_cleared": auto_cleared}
     finally:
         store.close()
 

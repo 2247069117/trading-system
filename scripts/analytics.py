@@ -21,8 +21,10 @@ def summarize(store):
         losses = [abs(value) for value in pnls if value < 0]
         net_pnl = sum(pnls)
         profit_factor = sum(wins) / sum(losses) if losses else (math.inf if wins else 0.0)
+        estimated = sum(1 for item in items if item.get("estimated"))
         rows.append({"symbol": symbol, "direction": direction, "strategy_hash": strategy_hash,
                      "trades": len(items), "wins": len(wins), "win_rate": len(wins)/len(items),
+                     "estimated_trades": estimated, "fill_backed_trades": len(items) - estimated,
                      "net_pnl": net_pnl, "avg_net_pnl": net_pnl/len(items),
                      "profit_factor": None if math.isinf(profit_factor) else profit_factor,
                      "sample_status": "insufficient" if len(items) < 10 else "monitoring",
@@ -32,12 +34,14 @@ def summarize(store):
                                       for reason in sorted({item.get("exit_reason") for item in items})}})
     candidates = []
     for row in rows:
-        if row["trades"] >= 20 and row["net_pnl"] < 0:
+        # Equity-delta estimates keep the sample complete but never drive a
+        # parameter candidate: those require exchange-fill-backed results only.
+        if row["fill_backed_trades"] >= 20 and row["net_pnl"] < 0:
             row["sample_status"] = "review_candidate"
             candidates.append({"type": "review_underperformer", "action": "observe_and_backtest",
                                "symbol": row["symbol"], "direction": row["direction"],
                                "strategy_hash": row["strategy_hash"], "basis": row})
-        elif row["trades"] >= 20 and row["net_pnl"] > 0:
+        elif row["fill_backed_trades"] >= 20 and row["net_pnl"] > 0:
             row["sample_status"] = "candidate_only"
             candidates.append({"type": "review_outperformer", "action": "shadow_validate",
                                "symbol": row["symbol"], "direction": row["direction"],
@@ -53,7 +57,10 @@ def summarize(store):
                             "trades": len(items), "wins": len(wins), "win_rate": len(wins)/len(items),
                             "net_pnl": sum(pnls), "avg_net_pnl": sum(pnls)/len(items),
                             "sample_status": "insufficient" if len(items) < 30 else "shadow_ready"})
+    estimated_total = sum(1 for result in results if result.get("estimated"))
     return {"schema_version": 2, "generated_at": utcnow(), "trades": len(results), "groups": rows,
+            "estimated_trades": estimated_total,
+            "fill_backed_trades": len(results) - estimated_total,
             "shadow_trades": len(shadow_results), "shadow_groups": shadow_rows,
             "learning_candidates": candidates,
             "policy_change_required": True,

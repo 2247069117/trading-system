@@ -1,0 +1,25 @@
+{
+  "enabled": true,
+  "reference_symbols": [
+    "BTC-USDT-SWAP",
+    "ETH-USDT-SWAP"
+  ],
+  "atr_rank_high": 0.9,
+  "atr_window_hours": 336,
+  "funding_extreme_pct": 0.001,
+  "trend_slope_pct": 0.02,
+  "trend_lookback_hours": 24,
+  "ttl_seconds": 3600,
+  "risk_multiplier": {
+    "high_volatility": 0.5,
+    "choppy": 0.75,
+    "trending": 1.0
+  },
+  "disabled_conditions": {
+    "high_volatility": [],
+    "choppy": [
+      "B"
+    ],
+    "trending": []
+  }
+}

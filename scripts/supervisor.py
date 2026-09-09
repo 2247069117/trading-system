@@ -13,6 +13,7 @@ from common import (ROOT, StateLockBusy, Store, canonical, digest, load_config,
 from executor import Engine
 from market import quote, signal, snapshot
 from okx import OKX
+from regime import assess
 from risk_gate import evaluate, instrument_valid
 from schema import PROPOSAL, VERDICT, validate
 from alert import emit
@@ -66,6 +67,21 @@ def finish_heartbeat(heartbeat, **fields):
     except OSError as exc:
         return str(exc)[:300]
     return None
+
+
+def archive_inbox(root, path, folder):
+    """Move an ingested mailbox file out of the hot inbox (issue #16).
+
+    The SQLite `inbox` marker is the ingest record; the physical file is only a
+    transport copy, so it is archived by UTC day instead of accumulating forever.
+    """
+    day = utcnow()[:10].replace("-", "")
+    target = Path(root) / "archive" / "inbox" / day / folder / path.name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        target = target.with_name(path.stem + "-" + uuid.uuid4().hex[:8] + path.suffix)
+    os.replace(path, target)
+    return str(target.relative_to(Path(root)))
 
 
 class Supervisor:
@@ -125,8 +141,26 @@ class Supervisor:
             self.config["symbols"] = []
             return []
 
+    def current_regime(self):
+        """Assess and seal the deterministic market regime (issue #15, form A).
+
+        Regime data is a risk input, not a safety gate: an unavailable or invalid
+        reading degrades to a neutral multiplier instead of stopping trading.
+        """
+        try:
+            value = assess(self.exchange, self.config)
+        except Exception as exc:
+            value = {"schema_version": 1, "created_at": utcnow(), "state": "unavailable",
+                     "label": "unknown", "risk_multiplier": 1.0, "disabled_conditions": [],
+                     "metrics": {}, "errors": [{"symbol": "*", "error": str(exc)[:300]}]}
+            self.store.event("regime_error", value["errors"])
+        self.store.put("regime", "latest", value)
+        self.store.event("regime", value)
+        return value
+
     def scan(self):
         self.refresh_dynamic_symbols()
+        regime = self.current_regime()
         instruments = {i["instId"]: i for i in self.exchange.instruments() if instrument_valid(i, self.config)}
         eligible = []
         for ticker in self.exchange.tickers():
@@ -149,11 +183,15 @@ class Supervisor:
                 projection["instrument"] = instruments[symbol]
                 projection["proposed_id"] = uuid.uuid4().hex
                 projection["signals"] = {d: {c: signal(s, d, c) for c in "ABC"} for d in ("long", "short")}
+                projection["regime"] = {"label": regime["label"],
+                                        "risk_multiplier": regime["risk_multiplier"],
+                                        "disabled_conditions": regime["disabled_conditions"]}
                 snapshots.append(projection)
             except Exception as exc:
                 skipped.append({"symbol": symbol, "reason": str(exc)})
-        self.store.event("scan", {"symbols": [s["symbol"] for s in snapshots], "skipped": skipped})
-        return {"policy": self.config, "snapshots": snapshots, "skipped": skipped}
+        self.store.event("scan", {"symbols": [s["symbol"] for s in snapshots], "skipped": skipped,
+                                  "regime": regime["label"]})
+        return {"policy": self.config, "regime": regime, "snapshots": snapshots, "skipped": skipped}
 
     def submit(self, proposal):
         validate(proposal, PROPOSAL)
@@ -171,9 +209,11 @@ class Supervisor:
         s = self.store.get("snapshot", proposal["snapshot_id"])
         if not s:
             raise ValueError("snapshot must originate from supervisor scan")
-        gate = evaluate(proposal, s["price"], self.config, s)
+        gate = evaluate(proposal, s["price"], self.config, s,
+                        regime=self.store.get("regime", "latest"))
         record = {"proposal": proposal, "hash": digest(proposal), "policy_hash": digest(self.config),
-                  "state": "pending" if gate["ok"] else "rejected", "gate": gate, "submitted_at": time.time()}
+                  "state": "pending" if gate["ok"] else "rejected", "gate": gate,
+                  "regime": gate.get("regime"), "submitted_at": time.time()}
         if self.engine.active() or self.store.get("runtime", "halt"):
             record.update(state="rejected", rejection="active_execution_or_halt")
         for previous in self.store.all("proposal"):
@@ -218,7 +258,8 @@ class Supervisor:
         # Fetch independently; the 90-second reasoning deadline starts after evidence preparation.
         try:
             s = self.seal_snapshot(record["proposal"]["symbol"])
-            gate = evaluate(record["proposal"], s["price"], self.config, s)
+            gate = evaluate(record["proposal"], s["price"], self.config, s,
+                            regime=self.store.get("regime", "latest"))
         except Exception:
             record.update(state="rejected", rejection="review_data_unavailable")
             self.store.put("proposal", pid, record)
@@ -256,8 +297,12 @@ class Supervisor:
         self.store.event("verdict", value)
         return record
 
+    def _archive_inbox(self, path, folder):
+        return archive_inbox(self.store.root, path, folder)
+
     def ingest(self):
         # Runtime alone accepts mailbox data. Malformed files are quarantined, never interpreted.
+        archived = []
         for folder, handler in (("proposals", self.submit), ("verdicts", self.verdict)):
             for path in sorted((self.store.root / folder).glob("*.json")):
                 marker = self.store.get("inbox", folder + "/" + path.name)
@@ -268,8 +313,18 @@ class Supervisor:
                     state = result["state"]
                 except Exception as exc:
                     state = "quarantined: " + str(exc).splitlines()[0]
-                self.store.put("inbox", folder + "/" + path.name, {"at": utcnow(), "result": state}, immutable=True)
-                self.store.event("inbox", {"path": folder + "/" + path.name, "result": state})
+                archived_path = None
+                try:
+                    archived_path = self._archive_inbox(path, folder)
+                    archived.append(archived_path)
+                except OSError as exc:
+                    self.store.event("inbox_archive_failed",
+                                     {"path": folder + "/" + path.name, "reason": str(exc)[:300]})
+                self.store.put("inbox", folder + "/" + path.name,
+                               {"at": utcnow(), "result": state, "archived": archived_path}, immutable=True)
+                self.store.event("inbox", {"path": folder + "/" + path.name, "result": state,
+                                           "archived": archived_path})
+        return archived
 
     def tick(self):
         self.ingest()
@@ -293,7 +348,7 @@ class Supervisor:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["scan", "pending", "review", "submit", "verdict", "ingest", "tick", "run", "status", "halt", "schema", "doctor"])
+    parser.add_argument("command", choices=["scan", "pending", "review", "submit", "verdict", "ingest", "tick", "run", "status", "halt", "clear", "regime", "schema", "doctor"])
     parser.add_argument("argument", nargs="?")
     args = parser.parse_args()
     config = load_config()
@@ -307,8 +362,11 @@ def main():
             heartbeat = None
             try:
                 # Slow public-data collection must never hold the trading engine lock.
-                if args.command in ("scan", "review"):
-                    result = supervisor.scan() if args.command == "scan" else supervisor.review(args.argument)
+                if args.command in ("scan", "review", "regime"):
+                    if args.command == "regime":
+                        result = supervisor.current_regime()
+                    else:
+                        result = supervisor.scan() if args.command == "scan" else supervisor.review(args.argument)
                     print(canonical(result), flush=True)
                     break
                 command = args.command
@@ -333,6 +391,11 @@ def main():
                     elif command == "halt":
                         supervisor.engine.halt(args.argument or "operator halt")
                         result = {"halt": True}
+                    elif command == "clear":
+                        previous = store.get("runtime", "halt")
+                        store.remove("runtime", "halt")
+                        store.event("halt_cleared", {"previous": previous, "by": "operator"})
+                        result = {"halt": store.get("runtime", "halt"), "cleared": previous}
                     elif command == "doctor":
                         exchange = supervisor.exchange
                         result = {"mode": config["mode"], "account": exchange.account(), "positions": exchange.positions(),
