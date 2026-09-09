@@ -8,7 +8,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
+sys.path.insert(0, str(Path(__file__).parent))
 from common import Store, utcnow
+from support import clear_env, restore_env
 from grid import (DEFAULT_POLICY, build_request, decide, doctor, open_grid, plan,
                   policy, snapshot_state, stop_grid, sync, validate)
 from okx import UnknownResult
@@ -72,6 +74,8 @@ class GridPilotTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         (self.root / "state").mkdir()
+        self.saved_env = clear_env()
+        self.addCleanup(restore_env, self.saved_env)
         self.config = {"mode": "demo", "max_spread_pct": 0.001}
         self.policy = validate({**DEFAULT_POLICY, "enabled": True,
                                 "open_regimes": ["choppy"],
@@ -95,11 +99,14 @@ class GridPilotTests(unittest.TestCase):
             store.put("runtime", "halt", {"at": utcnow(), "reason": halt})
         return store
 
-    def test_tracked_grid_policy_is_disabled(self):
+    def test_shipped_default_policy_is_disabled(self):
+        # The shipped default is off; the tracked file may be locally enabled for
+        # the pilot, so only its structure is asserted here (issue #20 lesson).
+        self.assertFalse(DEFAULT_POLICY["enabled"])
         value = policy(Path(__file__).parents[1])
-        self.assertFalse(value["enabled"])
-        self.assertEqual(value["algo_ord_type"], "grid")
+        self.assertIn(value["algo_ord_type"], ("grid", "contract_grid"))
         self.assertLessEqual(value["pilot_capital_usdt"], value["max_capital_usdt"])
+        self.assertLessEqual(value["pilot_capital_usdt"], 100.0)
 
     def test_disabled_pilot_never_plans_an_order(self):
         store = self.store()

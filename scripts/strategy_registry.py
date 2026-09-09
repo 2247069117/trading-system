@@ -10,6 +10,9 @@ from common import ROOT, Store, canonical, digest, load_config, save_json, utcno
 
 STATUSES = {"shadow", "canary", "active", "retired"}
 EVIDENCE_MODEL_VERSION = "execution-model-2"
+# The immutable identity of a strategy version. registered_at is metadata only.
+IDENTITY_FIELDS = ("schema_version", "strategy_id", "version", "prompt_hash",
+                   "feature_version", "policy_hash")
 
 
 def strategy_key(strategy_id, version):
@@ -36,16 +39,32 @@ def register(store, strategy_id, version, prompt_hash, feature_version, policy_h
              "policy_hash": policy_hash, "registered_at": utcnow()}
     if existing:
         # registered_at changes on each call and is not part of the immutable identity.
-        immutable_mismatch = any(existing.get(field) != value[field]
-                                 for field in ("schema_version", "strategy_id", "version",
-                                               "prompt_hash", "feature_version", "policy_hash"))
-        if immutable_mismatch:
+        if any(existing.get(field) != value[field] for field in IDENTITY_FIELDS):
             raise ValueError("strategy version is immutable")
         return {**existing, "status": current_status(store, key)}
     store.put("strategy", key, value, immutable=True)
     store.put("strategy_status", key, {"status": status, "updated_at": utcnow()}, immutable=True)
     store.event("strategy_registered", {**value, "status": status})
     return {**value, "status": current_status(store, key)}
+
+
+def identity_drift(store, strategy_id, version, prompt_hash, feature_version, policy_hash):
+    """Name every immutable field that differs from the registered record (#19).
+
+    Returns None when the version is unregistered or the identity matches.
+    """
+    existing = store.get("strategy", strategy_key(strategy_id, version))
+    if not existing:
+        return None
+    value = {"schema_version": 2, "strategy_id": strategy_id, "version": version,
+             "prompt_hash": prompt_hash, "feature_version": feature_version,
+             "policy_hash": policy_hash}
+    changed = [field for field in IDENTITY_FIELDS if existing.get(field) != value[field]]
+    if not changed:
+        return None
+    return {"strategy_id": strategy_id, "version": version, "changed": changed,
+            "registered": {field: existing.get(field) for field in IDENTITY_FIELDS},
+            "current": value}
 
 
 def current_status(store, key):

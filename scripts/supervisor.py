@@ -17,7 +17,7 @@ from regime import assess
 from risk_gate import evaluate, instrument_valid
 from schema import PROPOSAL, VERDICT, validate
 from alert import emit
-from strategy_registry import register
+from strategy_registry import identity_drift, register, strategy_key
 
 
 class Heartbeat:
@@ -69,6 +69,58 @@ def finish_heartbeat(heartbeat, **fields):
     return None
 
 
+def active_prompt_hash():
+    return digest(Path(__file__).with_name("proposer_prompt.md").read_text(encoding="utf-8"))
+
+
+def identity_message(config, drift):
+    return ("strategy identity changed for %s:%s (%s); bump state/config.json strategy_version "
+            "in the same commit before restarting the supervisor"
+            % (config["strategy_id"], config["strategy_version"], ", ".join(drift["changed"])))
+
+
+def strategy_identity_status(store, config):
+    """Preflight: does the registered identity still match this checkout?
+
+    Any change to a prompt, the feature version or the policy changes the
+    identity hash. The registry is immutable by design, so the operator must bump
+    `state/config.json` `strategy_version` in the same commit; otherwise every
+    Supervisor process dies at startup (issue #19).
+    """
+    prompt_hash = active_prompt_hash()
+    policy_hash = digest(config)
+    registered = store.get("strategy", strategy_key(config["strategy_id"], config["strategy_version"]))
+    drift = identity_drift(store, config["strategy_id"], config["strategy_version"],
+                           prompt_hash, config["feature_version"], policy_hash)
+    status = {"ok": drift is None, "strategy_id": config["strategy_id"],
+              "strategy_version": config["strategy_version"],
+              "feature_version": config["feature_version"], "prompt_hash": prompt_hash,
+              "policy_hash": policy_hash, "registered": registered is not None,
+              "drift": drift, "remedy": None}
+    if drift:
+        status["remedy"] = ("bump state/config.json strategy_version in the same commit as the "
+                            "prompt/feature/policy change")
+        status["message"] = identity_message(config, drift)
+    return status
+
+
+def register_active_strategy(store, config):
+    """Register the active identity, or fail with an actionable error and alert."""
+    prompt_hash = active_prompt_hash()
+    policy_hash = digest(config)
+    try:
+        return register(store, config["strategy_id"], config["strategy_version"], prompt_hash,
+                        config["feature_version"], policy_hash, "active")
+    except ValueError as exc:
+        drift = identity_drift(store, config["strategy_id"], config["strategy_version"],
+                               prompt_hash, config["feature_version"], policy_hash)
+        message = identity_message(config, drift) if drift else str(exc)
+        emit(store, "critical", "strategy_identity_drift", message,
+             {"strategy_id": config["strategy_id"], "strategy_version": config["strategy_version"],
+              "changed": (drift or {}).get("changed"), "error": str(exc)[:300]})
+        raise ValueError(message) from exc
+
+
 def archive_inbox(root, path, folder):
     """Move an ingested mailbox file out of the hot inbox (issue #16).
 
@@ -90,9 +142,7 @@ class Supervisor:
         self.candidate_symbols = tuple(config["symbols"])
         self.engine = Engine(store, exchange, config)
         # Ensure every live proposal has a registered immutable baseline identity.
-        register(store, config["strategy_id"], config["strategy_version"],
-                 digest(Path(__file__).with_name("proposer_prompt.md").read_text(encoding="utf-8")),
-                 config["feature_version"], digest(config), "active")
+        register_active_strategy(store, config)
 
     def seal_snapshot(self, symbol):
         if symbol not in self.config["symbols"]:
@@ -348,7 +398,7 @@ class Supervisor:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["scan", "pending", "review", "submit", "verdict", "ingest", "tick", "run", "status", "halt", "clear", "regime", "schema", "doctor"])
+    parser.add_argument("command", choices=["scan", "pending", "review", "submit", "verdict", "ingest", "tick", "run", "status", "halt", "clear", "regime", "preflight", "schema", "doctor"])
     parser.add_argument("argument", nargs="?")
     args = parser.parse_args()
     config = load_config()
@@ -356,8 +406,14 @@ def main():
         print(canonical(VERDICT if args.argument == "verdict" else PROPOSAL))
         return
     store = Store()
-    supervisor = Supervisor(store, OKX(config), config)
     try:
+        if args.command == "preflight":
+            # Runs before any Supervisor construction so a drifted strategy
+            # identity is reported instead of crashing every cron tick (#19).
+            status = strategy_identity_status(store, config)
+            print(canonical(status), flush=True)
+            raise SystemExit(0 if status["ok"] else 1)
+        supervisor = Supervisor(store, OKX(config), config)
         while True:
             heartbeat = None
             try:

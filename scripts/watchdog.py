@@ -49,6 +49,23 @@ def failure_threshold():
     return value
 
 
+RESULT_DEFAULTS = {"ok": True, "reason": None, "halted": None, "failures": 0, "threshold": None,
+                   "grace_remaining": None, "active": None, "halt": None, "auto_cleared": None,
+                   "flat": False, "protection": None, "action": None, "heartbeat_age": None,
+                   "error": None}
+
+
+def result(**fields):
+    """Stable result shape: every key is always present.
+
+    Hermes and the tests read these keys directly, so a different failure path
+    must never surface as a bare KeyError (issue #20).
+    """
+    value = dict(RESULT_DEFAULTS)
+    value.update(fields)
+    return value
+
+
 def record_failure(store, kind, reason, details):
     previous = store.get("watchdog_failure", kind) or {}
     record = {"kind": kind, "count": int(previous.get("count", 0)) + 1,
@@ -74,8 +91,8 @@ def transient_failure(store, root, config, kind, code, reason, details):
     alert_details = {**details, "consecutive_failures": count, "failure_threshold": threshold}
     if count < threshold:
         emit(store, "warning", code, reason + "; grace period active", alert_details)
-        return {"ok": False, "reason": reason, "failures": count, "threshold": threshold,
-                "grace_remaining": threshold - count, "halted": False}
+        return result(ok=False, reason=reason, failures=count, threshold=threshold,
+                      grace_remaining=threshold - count, halted=False)
 
     emit(store, "critical", code, reason + "; failure threshold reached", alert_details)
     halted = store.get("runtime", "halt") is not None
@@ -89,8 +106,8 @@ def transient_failure(store, root, config, kind, code, reason, details):
             # Keep the failure streak so the next watchdog poll retries the write.
             emit(store, "critical", "watchdog_halt_write_failed", "watchdog halt write failed",
                  {"error": str(exc)[:300], "reason": reason})
-    return {"ok": False, "reason": reason, "failures": count, "threshold": threshold,
-            "grace_remaining": 0, "halted": halted}
+    return result(ok=False, reason=reason, failures=count, threshold=threshold,
+                  grace_remaining=0, halted=halted)
 
 
 def run_once(root=ROOT):
@@ -129,9 +146,9 @@ def run_once(root=ROOT):
                      reason + "; no active position, protective halt not required",
                      {**details, "consecutive_failures": record["count"],
                       "failure_threshold": failure_threshold()})
-                heartbeat_failure = {"ok": False, "reason": reason, "failures": record["count"],
-                                     "threshold": failure_threshold(), "grace_remaining": 0,
-                                     "halted": False, "flat": True}
+                heartbeat_failure = result(ok=False, reason=reason, failures=record["count"],
+                                           threshold=failure_threshold(), grace_remaining=0,
+                                           halted=False, flat=True)
         else:
             clear_failure(store, "heartbeat")
         exchange = OKX(config)
@@ -144,7 +161,8 @@ def run_once(root=ROOT):
         clear_failure(store, "reconciliation")
         if not reconciled:
             emit(store, "critical", "orphan_state", "exchange state does not match local execution")
-            return {"ok": False, "reason": "orphan_state"}
+            return result(ok=False, reason="orphan_state",
+                          halted=store.get("runtime", "halt") is not None)
         active = engine.active()
         auto_cleared = None
         halt = store.get("runtime", "halt")
@@ -171,16 +189,15 @@ def run_once(root=ROOT):
                     emit(store, "warning", "watchdog_protection_lock_busy",
                          "unprotected-position check deferred while supervisor owns runtime lock",
                          {"execution_id": active["id"], "quantity": str(size)})
-                    return {"ok": False, "reason": "protection_check_deferred",
-                            "active": active["id"],
-                            "halted": store.get("runtime", "halt") is not None}
+                    return result(ok=False, reason="protection_check_deferred",
+                                  active=active["id"],
+                                  halted=store.get("runtime", "halt") is not None)
                 except Exception as exc:
                     emit(store, "critical", "unprotected_close_failed",
                          "protective close failed or has an unknown exchange result",
                          {"execution_id": active["id"], "error": str(exc)[:300]})
-                    return {"ok": False, "reason": "unprotected_close_failed",
-                            "active": active["id"], "halted": True,
-                            "error": str(exc)[:300]}
+                    return result(ok=False, reason="unprotected_close_failed",
+                                  active=active["id"], halted=True, error=str(exc)[:300])
                 if action["state"] in ("protected", "flat"):
                     # The supervisor completed protection (or the position closed)
                     # before the watchdog acquired the lock. Do not act on the
@@ -191,19 +208,18 @@ def run_once(root=ROOT):
                          "active position has no verified native stop",
                          {"execution_id": active["id"], "quantity": str(size),
                           "action": action["state"]})
-                    return {"ok": False, "reason": "unprotected_position",
-                            "active": active["id"], "halted": True,
-                            "action": action["state"]}
+                    return result(ok=False, reason="unprotected_position",
+                                  active=active["id"], halted=True, action=action["state"])
         if active and active.get("mode") != config["mode"]:
             emit(store, "critical", "mode_mismatch", "execution mode differs from policy")
             engine.halt("execution mode differs from policy")
-            return {"ok": False, "reason": "mode_mismatch"}
+            return result(ok=False, reason="mode_mismatch", active=active["id"], halted=True)
         if heartbeat_failure:
-            return {**heartbeat_failure, "active": active["id"] if active else None,
-                    "halt": store.get("runtime", "halt"), "auto_cleared": auto_cleared}
-        return {"ok": True, "heartbeat_age": heartbeat_age,
-                "active": active["id"] if active else None, "protection": protection,
-                "halt": store.get("runtime", "halt"), "auto_cleared": auto_cleared}
+            return result(**{**heartbeat_failure, "active": active["id"] if active else None,
+                             "halt": store.get("runtime", "halt"), "auto_cleared": auto_cleared})
+        return result(ok=True, heartbeat_age=heartbeat_age,
+                      active=active["id"] if active else None, protection=protection,
+                      halt=store.get("runtime", "halt"), auto_cleared=auto_cleared)
     finally:
         store.close()
 

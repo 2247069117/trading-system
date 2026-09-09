@@ -61,6 +61,20 @@ Policy lives in the tracked `state/grid.json` and ships **disabled**. A real ord
 
 An unknown write result is never retried: the record is marked `unknown`, a `grid_write_unknown` alert is emitted and `sync` reconciles by client ID. A grid failure never sets the v2 circuit breaker, and the regime gate never opens a grid outside the configured `open_regimes`.
 
+## Deployment and strategy identity
+
+Any change to `scripts/proposer_prompt.md` (or to `feature_version` or `state/config.json`) changes the immutable strategy identity hash. `strategy_registry.register` refuses to overwrite a registered version, so a prompt change **must** bump `strategy_version` in `state/config.json` in the same commit; otherwise every `Supervisor` process dies at startup with `strategy version is immutable` and the whole cron chain stops (issue #19).
+
+Run the preflight after every `git pull` and before restarting cron:
+
+```
+python scripts/supervisor.py preflight
+```
+
+It prints the registered and current identity hashes and, on drift, the exact changed fields plus the remedy, and exits non-zero. A drifted `Supervisor` startup also emits a `strategy_identity_drift` critical alert before raising, so the failure is never silent.
+
+Unit tests are deployment-independent: they read `tests/fixtures/config.json` and clear `TRADING_*` overrides, so a checkout with an uncommitted `mode: live` or an exported `TRADING_MODE=live` cannot produce false failures (issue #20). `watchdog.run_once` always returns the same keys, so a different failure path can never surface as a bare `KeyError`.
+
 ## Contracts and tests
 
 - `scripts/schema.py`: JSON Schema v2 and direction-aware R:R.

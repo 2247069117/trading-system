@@ -7,7 +7,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
+sys.path.insert(0, str(Path(__file__).parent))
 from common import Store, utcnow
+from support import clear_env, restore_env
 from regime import DEFAULT_POLICY, assess, classify, gate_view, policy
 from risk_gate import evaluate, size_order
 from supervisor import Supervisor
@@ -39,6 +41,8 @@ class RegimeGateTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         (self.root / "state").mkdir()
+        self.saved_env = clear_env()
+        self.addCleanup(restore_env, self.saved_env)
         self.now = time.time()
         self.config = {
             "version": 2, "mode": "demo", "symbols": ["BTC-USDT-SWAP"],
@@ -68,20 +72,26 @@ class RegimeGateTests(unittest.TestCase):
                 "policy": {**DEFAULT_POLICY, "ttl_seconds": 3600}}
 
     def test_tracked_regime_policy_is_valid(self):
-        value = policy()
-        self.assertTrue(value["enabled"])
-        self.assertEqual(value["risk_multiplier"]["high_volatility"], 0.5)
-        self.assertEqual(value["disabled_conditions"]["choppy"], ["B"])
+        # Structure only: the operator may tune thresholds in the tracked file.
+        value = policy(root=Path(__file__).parents[1])
+        self.assertIsInstance(value["enabled"], bool)
+        for label in ("trending", "choppy", "high_volatility"):
+            self.assertTrue(0 < value["risk_multiplier"][label] <= 1)
+            self.assertTrue(set(value["disabled_conditions"][label]) <= {"A", "B", "C"})
+        for key in ("atr_rank_high", "funding_extreme_pct", "trend_slope_pct"):
+            self.assertTrue(0 < value[key] <= 1)
+        self.assertTrue(value["reference_symbols"])
+        self.assertTrue(60 <= value["ttl_seconds"] <= 86400)
 
     def test_classify_labels(self):
-        current_policy = policy()
+        current_policy = {**DEFAULT_POLICY}
         labels = {kind: classify(bars(series(kind), self.now), 0.0, current_policy, self.now)["label"]
                   for kind in ("choppy", "trending", "high_volatility")}
         self.assertEqual(labels, {"choppy": "choppy", "trending": "trending",
                                   "high_volatility": "high_volatility"})
 
     def test_funding_extreme_forces_high_volatility(self):
-        result = classify(bars(series("choppy"), self.now), 0.002, policy(), self.now)
+        result = classify(bars(series("choppy"), self.now), 0.002, {**DEFAULT_POLICY}, self.now)
         self.assertEqual(result["label"], "high_volatility")
 
     def test_gate_view_is_neutral_when_missing_stale_or_unavailable(self):
@@ -143,12 +153,14 @@ class RegimeGateTests(unittest.TestCase):
         store = Store(self.root)
         supervisor = object.__new__(Supervisor)
         supervisor.store = store
-        supervisor.config = self.config
+        # Pin the built-in policy so a locally tuned state/regime.json cannot
+        # change this test's expectation.
+        supervisor.config = {**self.config, "regime": {**DEFAULT_POLICY}}
         supervisor.exchange = Exchange()
         record = supervisor.current_regime()
         self.assertEqual(record["state"], "assessed")
         self.assertEqual(record["label"], "choppy")
-        self.assertEqual(record["disabled_conditions"], ["B"])
+        self.assertEqual(record["disabled_conditions"], DEFAULT_POLICY["disabled_conditions"]["choppy"])
         self.assertEqual(store.get("regime", "latest"), record)
         self.assertEqual(len(store.events("regime")), 1)
         store.close()

@@ -9,7 +9,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
+sys.path.insert(0, str(Path(__file__).parent))
 from common import Store, digest, load_config, read_json, save_json, state_lock, utcnow
+from support import base_config, clear_env, restore_env
 from risk_gate import evaluate
 from executor import Engine
 from okx import ExchangeError
@@ -19,7 +21,8 @@ from replay import _simulate, replay
 from strategy_registry import (EVIDENCE_MODEL_VERSION, promote, register, score,
                                strategy_identity)
 from canary import tick as canary_tick
-from supervisor import Heartbeat, Supervisor
+from supervisor import (Heartbeat, Supervisor, register_active_strategy,
+                       strategy_identity_status)
 
 
 class RuntimeInvariantTests(unittest.TestCase):
@@ -27,6 +30,9 @@ class RuntimeInvariantTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         (self.root / "state").mkdir()
+        self.saved_env = clear_env()
+        self.addCleanup(restore_env, self.saved_env)
+        os.environ["TRADING_MODE"] = "demo"
         self.config = {
             "version": 2, "mode": "demo", "symbols": ["BTC-USDT-SWAP"],
             "max_leverage": 3, "max_risk_pct": .005, "max_entry_deviation_pct": .005,
@@ -94,15 +100,12 @@ class RuntimeInvariantTests(unittest.TestCase):
         store.close()
 
     def test_live_mode_requires_explicit_deployment_environment(self):
-        config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())
-        config["mode"] = "demo"
-        (self.root / "state" / "config.json").write_text(json.dumps(config))
+        self.deploy_config()
         with patch.dict(os.environ, {"TRADING_MODE": "live", "TRADING_ENABLE_LIVE": "YES"}):
             self.assertEqual(load_config(self.root)["mode"], "live")
 
     def test_invalid_deployment_mode_is_rejected(self):
-        config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())
-        (self.root / "state" / "config.json").write_text(json.dumps(config))
+        self.deploy_config()
         with patch.dict(os.environ, {"TRADING_MODE": "paper"}):
             with self.assertRaisesRegex(ValueError, "TRADING_MODE must be demo or live"):
                 load_config(self.root)
@@ -232,7 +235,7 @@ class RuntimeInvariantTests(unittest.TestCase):
             return []
 
     def deploy_config(self, **overrides):
-        config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())
+        config = base_config(**overrides)
         config.update(overrides)
         (self.root / "state" / "config.json").write_text(json.dumps(config))
         return config
@@ -320,9 +323,7 @@ class RuntimeInvariantTests(unittest.TestCase):
         store.close()
 
     def test_active_execution_gets_bounded_heartbeat_grace(self):
-        config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())
-        config["mode"] = "demo"
-        (self.root / "state" / "config.json").write_text(json.dumps(config))
+        self.deploy_config()
         old = datetime.fromtimestamp(time.time() - 90, timezone.utc).isoformat()
         save_json(self.root / "state" / "health.json", {"at": old, "ok": True})
         store = Store(self.root)
@@ -351,9 +352,7 @@ class RuntimeInvariantTests(unittest.TestCase):
         self.assertEqual(result["active"], "active")
 
     def test_active_execution_grace_remains_bounded(self):
-        config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())
-        config["mode"] = "demo"
-        (self.root / "state" / "config.json").write_text(json.dumps(config))
+        self.deploy_config()
         # Base age 180s, doubled to 360s while a position is exposed.
         old = datetime.fromtimestamp(time.time() - 400, timezone.utc).isoformat()
         save_json(self.root / "state" / "health.json", {"at": old, "ok": True})
@@ -371,9 +370,7 @@ class RuntimeInvariantTests(unittest.TestCase):
         self.assertEqual(result["failures"], 1)
 
     def test_watchdog_closes_position_when_exchange_stop_is_missing(self):
-        config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())
-        config["mode"] = "demo"
-        (self.root / "state" / "config.json").write_text(json.dumps(config))
+        self.deploy_config()
         save_json(self.root / "state" / "health.json", {"at": utcnow(), "ok": True})
         store = Store(self.root)
         store.put("execution", "active", {
@@ -416,9 +413,7 @@ class RuntimeInvariantTests(unittest.TestCase):
         store.close()
 
     def test_watchdog_checks_protection_even_with_stale_heartbeat(self):
-        config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())
-        config["mode"] = "demo"
-        (self.root / "state" / "config.json").write_text(json.dumps(config))
+        self.deploy_config()
         store = Store(self.root)
         store.put("execution", "active", {
             "id": "active", "state": "active", "mode": "demo", "entry_id": "entry",
@@ -452,9 +447,7 @@ class RuntimeInvariantTests(unittest.TestCase):
         self.assertEqual(len(placed), 1)
 
     def test_watchdog_unknown_close_result_is_not_resubmitted(self):
-        config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())
-        config["mode"] = "demo"
-        (self.root / "state" / "config.json").write_text(json.dumps(config))
+        self.deploy_config()
         save_json(self.root / "state" / "health.json", {"at": utcnow(), "ok": True})
         store = Store(self.root)
         store.put("execution", "active", {
@@ -494,9 +487,7 @@ class RuntimeInvariantTests(unittest.TestCase):
         store.close()
 
     def test_watchdog_accepts_verified_exchange_stop(self):
-        config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())
-        config["mode"] = "demo"
-        (self.root / "state" / "config.json").write_text(json.dumps(config))
+        self.deploy_config()
         save_json(self.root / "state" / "health.json", {"at": utcnow(), "ok": True})
         store = Store(self.root)
         store.put("execution", "active", {
@@ -555,9 +546,7 @@ class RuntimeInvariantTests(unittest.TestCase):
         store.close()
 
     def test_watchdog_rechecks_protection_after_acquiring_lock(self):
-        config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())
-        config["mode"] = "demo"
-        (self.root / "state" / "config.json").write_text(json.dumps(config))
+        self.deploy_config()
         save_json(self.root / "state" / "health.json", {"at": utcnow(), "ok": True})
         store = Store(self.root)
         store.put("execution", "active", {
@@ -612,9 +601,7 @@ class RuntimeInvariantTests(unittest.TestCase):
         self.assertEqual(read_json(self.root / "state" / "health.json")["state"], "idle")
 
     def test_success_resets_reconciliation_failure_streak(self):
-        config = json.loads(Path(__file__).parents[1].joinpath("state", "config.json").read_text())
-        config["mode"] = "demo"
-        (self.root / "state" / "config.json").write_text(json.dumps(config))
+        self.deploy_config()
         save_json(self.root / "state" / "health.json", {"at": utcnow(), "ok": True})
         state = {"fail": True}
 
@@ -1170,6 +1157,70 @@ class RuntimeInvariantTests(unittest.TestCase):
         self.assertIsNotNone(store.get("inbox", "proposals/p1.json"))
         store.close()
 
+
+
+
+    def test_deploy_config_ignores_workspace_overrides(self):
+        # A deployment checkout may carry an uncommitted mode:live override in
+        # state/config.json; tests must not inherit it (issue #20).
+        polluted = self.root / "polluted.json"
+        polluted.write_text(json.dumps({**base_config(), "mode": "live"}))
+        with patch("support.CONFIG_FIXTURE", polluted):
+            config = self.deploy_config()
+        self.assertEqual(config["mode"], "demo")
+
+    def test_watchdog_result_shape_is_stable_on_every_path(self):
+        self.deploy_config()
+        store = Store(self.root)
+        store.put("execution", "active", {
+            "id": "active", "state": "active", "mode": "live", "entry_id": "entry",
+            "stop_id": "stop", "orders": [], "plan": {"stop_price": "90"},
+            "proposal": {"symbol": "BTC-USDT-SWAP", "direction": "long"},
+        })
+        store.close()
+        with patch("watchdog.OKX", self.FlatExchange):
+            value = run_once(self.root)
+        self.assertEqual(value["reason"], "mode_mismatch")
+        for key in ("ok", "reason", "halted", "failures", "threshold", "grace_remaining",
+                    "active", "halt", "auto_cleared", "flat", "protection", "action",
+                    "heartbeat_age", "error"):
+            self.assertIn(key, value)
+        store = Store(self.root)
+        self.assertIsNotNone(store.get("runtime", "halt"))
+        store.close()
+
+    def test_preflight_reports_strategy_identity_drift(self):
+        store = Store(self.root)
+        config = {**self.config, "strategy_id": "baseline", "strategy_version": "v1",
+                  "feature_version": "market-2"}
+        register(store, "baseline", "v1", "a" * 64, "market-2", digest(config), "active")
+        status = strategy_identity_status(store, config)
+        self.assertFalse(status["ok"])
+        self.assertEqual(status["drift"]["changed"], ["prompt_hash"])
+        self.assertIn("strategy_version", status["remedy"])
+        store.close()
+
+    def test_preflight_is_clean_for_a_matching_identity(self):
+        store = Store(self.root)
+        config = {**self.config, "strategy_id": "baseline", "strategy_version": "v1",
+                  "feature_version": "market-2"}
+        register_active_strategy(store, config)
+        status = strategy_identity_status(store, config)
+        self.assertTrue(status["ok"])
+        self.assertTrue(status["registered"])
+        self.assertIsNone(status["drift"])
+        store.close()
+
+    def test_register_active_strategy_alerts_and_fails_on_drift(self):
+        store = Store(self.root)
+        config = {**self.config, "strategy_id": "baseline", "strategy_version": "v1",
+                  "feature_version": "market-2"}
+        register(store, "baseline", "v1", "a" * 64, "market-2", digest(config), "active")
+        with self.assertRaisesRegex(ValueError, "strategy_version"):
+            register_active_strategy(store, config)
+        codes = [item["payload"]["code"] for item in store.events("alert")]
+        self.assertIn("strategy_identity_drift", codes)
+        store.close()
 
 if __name__ == "__main__":
     unittest.main()
