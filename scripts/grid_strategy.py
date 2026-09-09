@@ -23,6 +23,7 @@ from common import ROOT, Store, canonical, digest, load_config, read_json, save_
 from grid import OVERLAY_FIELDS, effective_policy, plan, policy, snapshot_state
 from okx import OKX
 from schema import validate
+from supervisor import archive_inbox
 
 PROMPT_FILE = "grid_strategist_prompt.md"
 SUGGESTION = {
@@ -95,12 +96,15 @@ def _epoch(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
 
 
-def ingest(store, exchange, config, value, suggestion, source=None, now=None):
+def ingest(store, exchange, config, value, suggestion, source=None, source_path=None, now=None):
     """Validate a strategist suggestion and, if the gate is open, seal an overlay."""
     now = time.time() if now is None else now
     key = suggestion.get("suggestion_id") if isinstance(suggestion, dict) else None
     if not isinstance(key, str) or len(key) != 32:
         key = digest(suggestion)[:32]
+    existing = store.get("grid_suggestion", key)
+    if existing:
+        return {**existing, "duplicate": True}
     try:
         validate(suggestion, SUGGESTION)
     except Exception as exc:
@@ -152,7 +156,22 @@ def ingest(store, exchange, config, value, suggestion, source=None, now=None):
     store.event("grid_suggestion", record)
     store.put("grid_overlay", "latest", overlay_record)
     store.event("grid_overlay", overlay_record)
-    return {**record, "overlay": overlay_record}
+    archived = _archive(store, source_path)
+    return {**record, "overlay": overlay_record, **({"archived": archived} if archived else {})}
+
+
+def _archive(store, source_path):
+    if not source_path:
+        return None
+    path = Path(source_path)
+    if not path.exists():
+        return None
+    try:
+        return archive_inbox(store.root, path, "candidates")
+    except OSError as exc:
+        store.event("grid_suggestion_archive_failed",
+                    {"path": str(path), "reason": str(exc)[:300]})
+        return None
 
 
 def _iso(epoch):
@@ -200,7 +219,8 @@ def main():
                 raise SystemExit("ingest requires a suggestion JSON path")
             suggestion = read_json(args.argument)
             result = ingest(store, exchange, config, value, suggestion,
-                            source=os.path.basename(args.argument))
+                            source=os.path.basename(args.argument),
+                            source_path=args.argument)
             save_json(Path(args.output), result)
         elif args.command == "status":
             result = status(store, value)

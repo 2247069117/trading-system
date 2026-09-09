@@ -111,6 +111,19 @@ class StrategistTests(unittest.TestCase):
         self.assertIn("invalid_schema", record["rejection"])
         self.assertIsNotNone(self.store.get("candidate", record["candidate_id"]))
 
+    def test_ingest_is_idempotent_and_archives_the_file(self):
+        path = self.root / "candidates" / "strategy-a.json"
+        path.parent.mkdir()
+        path.write_text(json.dumps(self.candidate()))
+        first = strategist.ingest(self.store, self.config, self.value, self.candidate(),
+                                   source="strategy-a.json", source_path=str(path))
+        self.assertEqual(first["state"], "accepted")
+        self.assertIn("archive/inbox/", first["archived"])
+        self.assertFalse(path.exists())
+        second = strategist.ingest(self.store, self.config, self.value, self.candidate())
+        self.assertTrue(second["duplicate"])
+        self.assertEqual(len(self.store.all("candidate")), 1)
+
     def test_wake_runs_once_per_utc_day_and_force_bypasses(self):
         first = strategist.wake(self.store, self.config, self.value)
         second = strategist.wake(self.store, self.config, self.value)

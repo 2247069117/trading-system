@@ -24,7 +24,7 @@ from common import (ROOT, Store, canonical, digest, load_config, read_json, save
 from replay import replay as run_replay
 from schema import validate
 from strategy_registry import list_strategies, register, score
-from supervisor import active_prompt_hash
+from supervisor import active_prompt_hash, archive_inbox
 
 PROMPT_FILE = "strategist_prompt.md"
 DEFAULT_POLICY = {"enabled": True, "max_changes": 8, "candidate_ttl_seconds": 604800}
@@ -195,11 +195,15 @@ def _candidate_path(root, candidate_id):
     return Path(root) / "state" / "analytics" / "candidates" / (candidate_id + "-config.json")
 
 
-def ingest(store, config, value, candidate, source=None, now=None):
+def ingest(store, config, value, candidate, source=None, source_path=None, now=None):
     now = time.time() if now is None else now
     key = candidate.get("candidate_id") if isinstance(candidate, dict) else None
     if not isinstance(key, str) or len(key) != 32:
         key = digest(candidate)[:32]
+    existing = store.get("candidate", key)
+    if existing:
+        # Mailbox files may be replayed; an immutable candidate id is idempotent.
+        return {**existing, "duplicate": True}
     try:
         validate(candidate, CANDIDATE)
     except Exception as exc:
@@ -241,7 +245,22 @@ def ingest(store, config, value, candidate, source=None, now=None):
               "diff": config_diff(config, derived)}
     store.put("candidate", candidate["candidate_id"], record, immutable=True)
     store.event("candidate", record)
-    return record
+    archived = _archive(store, source_path)
+    return {**record, **({"archived": archived} if archived else {})}
+
+
+def _archive(store, source_path):
+    """Move an ingested candidate file out of the hot inbox (issue #16 discipline)."""
+    if not source_path:
+        return None
+    path = Path(source_path)
+    if not path.exists():
+        return None
+    try:
+        return archive_inbox(store.root, path, "candidates")
+    except OSError as exc:
+        store.event("candidate_archive_failed", {"path": str(path), "reason": str(exc)[:300]})
+        return None
 
 
 def config_diff(base, derived):
@@ -339,7 +358,7 @@ def main():
             if not args.argument:
                 raise SystemExit("ingest requires a candidate JSON path")
             result = ingest(store, config, value, read_json(args.argument),
-                            source=os.path.basename(args.argument))
+                            source=os.path.basename(args.argument), source_path=args.argument)
         elif args.command == "list":
             result = {"candidates": store.all("candidate")}
         elif args.command == "review":

@@ -202,6 +202,23 @@ class GridStrategistTests(unittest.TestCase):
         self.assertIsNone(overlay(store, changed))
         store.close()
 
+    def test_ingest_is_idempotent_and_archives_the_file(self):
+        path = self.root / "candidates" / "grid-a.json"
+        path.parent.mkdir()
+        path.write_text(json.dumps(self.suggestion()))
+        store = self.store(regime="choppy")
+        first = grid_strategy.ingest(store, GridExchange(), self.config, self.base,
+                                     self.suggestion(), source="grid-a.json",
+                                     source_path=str(path))
+        self.assertEqual(first["state"], "accepted")
+        self.assertIn("archive/inbox/", first["archived"])
+        self.assertFalse(path.exists())
+        second = grid_strategy.ingest(store, GridExchange(), self.config, self.base,
+                                      self.suggestion())
+        self.assertTrue(second["duplicate"])
+        self.assertEqual(len(store.all("grid_suggestion")), 1)
+        store.close()
+
     def test_status_and_clear(self):
         store = self.store(regime="choppy")
         grid_strategy.ingest(store, GridExchange(), self.config, self.base, self.suggestion())
