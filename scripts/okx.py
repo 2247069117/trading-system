@@ -168,6 +168,12 @@ class OKX:
         return self.request("GET", "/api/v5/tradingBot/grid/orders-algo-details",
                             {"algoOrdType": algo_ord_type, "algoId": algo_id}, private=True)[0]
 
+    def grid_history(self, algo_ord_type, algo_id):
+        """Finished grid (after a stop or fill-out); []-safe, returns None if absent."""
+        rows = self.request("GET", "/api/v5/tradingBot/grid/orders-algo-history",
+                            {"algoOrdType": algo_ord_type, "algoId": algo_id}, private=True)
+        return (rows or [None])[0]
+
     def grid_stop(self, body):
         return self.request("POST", "/api/v5/tradingBot/grid/stop-order-algo", body=[body], private=True)
 

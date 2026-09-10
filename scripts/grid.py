@@ -34,6 +34,12 @@ from risk_gate import dec
 
 LABELS = ("trending", "choppy", "high_volatility")
 HARD_CAPITAL_CEILING = 100.0
+# Local record states that claim the exchange still holds this pilot. `sync` and
+# `stop` use them to converge a finished pilot; without that convergence a local
+# record stays `running` forever and every consumer of the `grid` objects
+# misreads a closed pilot as a live one.
+GRID_LIVE_STATES = ("requested", "unknown", "running")
+GRID_CLOSED_ABSENT = "absent_from_exchange"
 DEFAULT_POLICY = {
     "enabled": False,
     "algo_ord_type": "grid",
@@ -320,15 +326,62 @@ def open_grid(store, exchange, config, value, now=None, confirm=False):
     return {**prepared, "action": "opened", "record": record}
 
 
+def _final_pnl(exchange, algo_ord_type, algo_id):
+    """Best-effort final PnL of a finished grid. Never raises: a missing history
+    endpoint only means the record closes without a settled figure."""
+    getter = getattr(exchange, "grid_history", None)
+    if getter is None or not algo_id:
+        return None
+    try:
+        row = getter(algo_ord_type, algo_id)
+    except Exception:
+        return None
+    if not row:
+        return None
+    try:
+        grid_profit = float(row.get("gridProfit") or 0.0)
+        float_profit = float(row.get("floatProfit") or 0.0)
+    except (TypeError, ValueError):
+        return None
+    return {"state": row.get("state"), "grid_profit": grid_profit,
+            "float_profit": float_profit, "total_pnl": grid_profit + float_profit,
+            "pnl_ratio": row.get("pnlRatio"), "source": "okx.grid_history"}
+
+
+def _converge_closed(store, value, algo_ids, reason):
+    """Mark matching local live records closed once the exchange confirms this
+    pilot is gone. Pure local bookkeeping: no exchange call, no order."""
+    closed = []
+    wanted = {str(item) for item in algo_ids if item}
+    for record in store.all("grid"):
+        if record.get("state") not in GRID_LIVE_STATES:
+            continue
+        if record.get("symbol") != value["symbol"]:
+            continue
+        if wanted and str(record.get("algo_id")) not in wanted:
+            continue
+        record.update(state="closed", closed_at=utcnow(), close_reason=reason)
+        store.put("grid", record["id"], record)
+        store.event("grid_closed_absent", record)
+        closed.append({"id": record["id"], "algo_id": record.get("algo_id"),
+                       "state": "closed", "close_reason": reason})
+    return closed
+
+
 def stop_grid(store, exchange, config, value, algo_id=None, confirm=False, now=None):
     state = snapshot_state(store, exchange, config, value, now)
     grids = state["grids"]
     if algo_id:
         grids = [row for row in grids if row.get("algoId") == algo_id]
         if not grids:
-            return {"action": "refused", "reason": "no pending grid with algoId " + algo_id}
+            # The exchange has no such grid: converge the local record instead of
+            # leaving it live, so callers stop treating a finished pilot as open.
+            closed = _converge_closed(store, value, [algo_id], GRID_CLOSED_ABSENT)
+            return {"action": "refused", "reason": "no pending grid with algoId " + algo_id,
+                    "closed": closed}
     if not grids:
-        return {"action": "hold", "reason": "no pending grid to stop"}
+        closed = _converge_closed(store, value, [], GRID_CLOSED_ABSENT)
+        return {"action": "hold", "reason": "no pending grid to stop", "closed": closed}
     if not confirm:
         return {"action": "refused", "reason": "stop requires --confirm", "pending_grids": len(grids)}
     if not live_enabled():
@@ -352,27 +405,45 @@ def stop_grid(store, exchange, config, value, algo_id=None, confirm=False, now=N
             continue
         store.event("grid_stopped", {"body": body, "response": response})
         stopped.append({"algo_id": row["algoId"], "state": "stopped", "response": response})
+        _converge_closed(store, value, [row["algoId"]], "stopped")
     return {"action": "stopped", "stopped": stopped, "regime": state["regime"]}
 
 
 def sync(store, exchange, value):
-    """Attach exchange algo IDs to local records; never sends an order."""
+    """Attach exchange algo IDs to local records and converge the finished ones.
+
+    Never sends an order. A local record that still claims to be live while the
+    exchange reports no pending grid for this symbol describes a pilot the
+    exchange is already done with (protective stop, manual stop, or fill-out):
+    it is marked `closed` with a best-effort settled PnL, because leaving it live
+    makes every consumer of the `grid` objects misread it as a running pilot.
+    """
     grids = exchange.grid_pending(value["algo_ord_type"], value["symbol"])
     by_client = {row.get("algoClOrdId"): row for row in grids if row.get("algoClOrdId")}
-    linked, unlinked = [], []
+    by_algo = {row.get("algoId"): row for row in grids if row.get("algoId")}
+    linked, unlinked, closed = [], [], []
     for record in store.all("grid"):
-        match = by_client.get(record.get("id"))
-        if not match:
+        match = by_client.get(record.get("id")) or by_algo.get(record.get("algo_id"))
+        if match:
+            if record.get("algo_id") != match.get("algoId") or record.get("state") != "running":
+                record.update(state="running", algo_id=match.get("algoId"), synced_at=utcnow())
+                store.put("grid", record["id"], record)
+            linked.append({"id": record["id"], "algo_id": match.get("algoId"),
+                           "state": match.get("state")})
             continue
-        if record.get("algo_id") != match.get("algoId") or record.get("state") != "running":
-            record.update(state="running", algo_id=match.get("algoId"), synced_at=utcnow())
+        if record.get("state") in GRID_LIVE_STATES and record.get("symbol") == value["symbol"]:
+            record.update(state="closed", closed_at=utcnow(), close_reason=GRID_CLOSED_ABSENT)
+            final = _final_pnl(exchange, value["algo_ord_type"], record.get("algo_id"))
+            if final:
+                record["final"] = final
             store.put("grid", record["id"], record)
-        linked.append({"id": record["id"], "algo_id": match.get("algoId"),
-                       "state": match.get("state")})
+            store.event("grid_closed_absent", record)
+            closed.append({"id": record["id"], "algo_id": record.get("algo_id"),
+                           "state": "closed", "final": final})
     for client_id, row in by_client.items():
         if not store.get("grid", client_id):
             unlinked.append({"algo_cl_ord_id": client_id, "algo_id": row.get("algoId")})
-    return {"pending": len(grids), "linked": linked, "unlinked": unlinked}
+    return {"pending": len(grids), "linked": linked, "unlinked": unlinked, "closed": closed}
 
 
 def doctor(store, exchange, config, value):

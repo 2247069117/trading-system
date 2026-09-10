@@ -27,12 +27,14 @@ class NoCallExchange:
 
 
 class GridExchange:
-    def __init__(self, price=60000.0, equity=131.0, available=131.0, grids=None, create_error=None):
+    def __init__(self, price=60000.0, equity=131.0, available=131.0, grids=None,
+                 create_error=None, history=None):
         self.price = price
         self.equity = equity
         self.available = available
         self.grids = list(grids or [])
         self.create_error = create_error
+        self.history = history
         self.created = []
         self.stopped = []
 
@@ -60,6 +62,9 @@ class GridExchange:
     def grid_stop(self, body):
         self.stopped.append(body)
         return {"algoId": body["algoId"]}
+
+    def grid_history(self, algo_ord_type, algo_id):
+        return self.history
 
 
 def regime_record(label, age=0.0):
@@ -253,6 +258,58 @@ class GridPilotTests(unittest.TestCase):
         self.assertEqual(result["linked"][0]["algo_id"], "algo-9")
         self.assertEqual(store.get("grid", "client-9")["state"], "running")
         self.assertEqual(exchange.created, [])
+        store.close()
+
+    def test_sync_closes_a_local_record_the_exchange_no_longer_has(self):
+        """A finished pilot must not stay `running` locally: stale live records
+        made every consumer (monitor, future capacity checks) misread it."""
+        store = self.store()
+        store.put("grid", "client-1", {"id": "client-1", "state": "running",
+                                       "symbol": self.policy["symbol"], "algo_id": "algo-1"})
+        exchange = GridExchange(grids=[], history={"state": "stopped", "gridProfit": "0.5",
+                                                 "floatProfit": "-0.8", "pnlRatio": "-0.01"})
+        result = sync(store, exchange, self.policy)
+        self.assertEqual(result["pending"], 0)
+        self.assertEqual([item["id"] for item in result["closed"]], ["client-1"])
+        record = store.get("grid", "client-1")
+        self.assertEqual(record["state"], "closed")
+        self.assertEqual(record["close_reason"], "absent_from_exchange")
+        self.assertAlmostEqual(record["final"]["total_pnl"], -0.3)
+        self.assertEqual(len(store.events("grid_closed_absent")), 1)
+        store.close()
+
+    def test_sync_keeps_a_pending_record_running(self):
+        grids = [{"algoId": "algo-9", "algoClOrdId": "client-9", "instId": "BTC-USDT"}]
+        store = self.store()
+        store.put("grid", "client-9", {"id": "client-9", "state": "running",
+                                       "symbol": self.policy["symbol"], "algo_id": "algo-9"})
+        result = sync(store, GridExchange(grids=grids), self.policy)
+        self.assertEqual(result["closed"], [])
+        self.assertEqual(store.get("grid", "client-9")["state"], "running")
+        store.close()
+
+    def test_stop_without_a_pending_grid_converges_the_record(self):
+        store = self.store(regime="trending")
+        store.put("grid", "client-1", {"id": "client-1", "state": "running",
+                                       "symbol": self.policy["symbol"], "algo_id": "algo-1"})
+        with patch.dict(os.environ, {"TRADING_GRID_ENABLE_LIVE": "YES"}):
+            result = stop_grid(store, GridExchange(grids=[]), self.config, self.policy, confirm=True)
+        self.assertEqual(result["action"], "hold")
+        self.assertEqual([item["id"] for item in result["closed"]], ["client-1"])
+        self.assertEqual(store.get("grid", "client-1")["state"], "closed")
+        store.close()
+
+    def test_a_successful_stop_converges_the_record_immediately(self):
+        grids = [{"algoId": "algo-1", "algoClOrdId": "client-1", "instId": "BTC-USDT"}]
+        store = self.store(regime="trending")
+        store.put("grid", "client-1", {"id": "client-1", "state": "running",
+                                       "symbol": self.policy["symbol"], "algo_id": "algo-1"})
+        with patch.dict(os.environ, {"TRADING_GRID_ENABLE_LIVE": "YES"}):
+            result = stop_grid(store, GridExchange(grids=grids), self.config, self.policy, confirm=True)
+        self.assertEqual(result["action"], "stopped")
+        record = store.get("grid", "client-1")
+        self.assertEqual(record["state"], "closed")
+        self.assertEqual(record["close_reason"], "stopped")
         store.close()
 
     def test_doctor_reports_the_blocking_reason(self):
