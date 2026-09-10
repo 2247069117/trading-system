@@ -44,6 +44,8 @@ The record is sealed in SQLite as `regime/latest` and appears in `scan` output (
 
 The gate is neutral (multiplier 1.0, nothing disabled) when the record is missing, older than `ttl_seconds`, disabled, or unavailable, so a regime data outage cannot block trading. Thresholds live in `state/regime.json` rather than `state/config.json` on purpose: config is part of the registered strategy policy hash, and changing it would invalidate the immutable strategy identity. Inspect the current regime with `python scripts/supervisor.py regime` or `python scripts/regime.py`.
 
+Deployments may gate the proposer's wake-up on this record: in a `choppy` regime the breakout template is already disabled and a grid is the intended instrument (see below), so waking the proposer only spends tokens and pushes `no_signal` noise. A monitor that reads `regime/latest` can keep the proposer silent while `choppy` and wake it on `trending`/`high_volatility`; the scan that refreshes the record then runs on its own schedule (README_HERMES step 13). A stale or missing regime record conservatively wakes the proposer (self-heal), never the reverse.
+
 ## Isolated grid pilot
 
 `scripts/grid.py` (issue #18) is a separate pilot that runs an exchange-side OKX tradingBot grid. It never places, cancels or resizes a v2 order and never writes v2 execution state; it reads the v2 slot only for mutual exclusion and keeps its own records under the `grid` object kind. Grid margin is accounted separately and does **not** consume the v2 `max_margin_pct` budget.
@@ -60,6 +62,8 @@ Policy lives in the tracked `state/grid.json` and ships **disabled**. A real ord
 | `grid.py sync` | attach exchange algo IDs to local records; never sends an order |
 
 An unknown write result is never retried: the record is marked `unknown`, a `grid_write_unknown` alert is emitted and `sync` reconciles by client ID. A grid failure never sets the v2 circuit breaker, and the regime gate never opens a grid outside the configured `open_regimes`.
+
+Stopping can be automatic: when the regime record turns into `close_regimes` and stays fresh, a scheduling monitor may run `grid.py stop --confirm` as a protective action (same philosophy as the deterministic v2 emergency close) and report the outcome. Opening a new grid stays operator-gated (`--confirm` + `TRADING_GRID_ENABLE_LIVE=YES` + a fresh `choppy` regime).
 
 ## Advisory strategist layers
 
