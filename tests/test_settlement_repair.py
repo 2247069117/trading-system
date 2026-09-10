@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
-from settlement_repair import contract_values, corrected_record
+from settlement_repair import contract_values, corrected_record, funding_within
 
 
 class SettlementRepairTests(unittest.TestCase):
@@ -55,6 +55,29 @@ class SettlementRepairTests(unittest.TestCase):
         self.assertEqual(contract_values(Exchange()),
                          {"XRP-USDT-SWAP": 100.0, "SOL-USDT-SWAP": 1.0,
                           "ETH-USDT-260925": 1.0})
+
+
+    def test_funding_only_repair_updates_an_already_scaled_record(self):
+        once = corrected_record(self._btc_result(), 0.01, 131.03, "first")
+        repaired = corrected_record(once, 0.01, 131.03, "second", funding=0.0)
+        self.assertIsNotNone(repaired)
+        assert repaired is not None
+        self.assertAlmostEqual(repaired["funding"], 0.0, places=9)
+        self.assertAlmostEqual(repaired["net_pnl"], -0.02536 - 0.0317, places=8)
+        # The contract-value context survives a later funding-only pass.
+        self.assertAlmostEqual(repaired["correction"]["original_gross_pnl"], -2.536, places=9)
+        self.assertEqual(repaired["correction"]["funding"]["before"], -0.0182)
+
+    def test_funding_within_only_counts_bills_inside_the_window(self):
+        class Exchange:
+            def bills(self, symbol=None, limit=100):
+                return [{"ts": "1000", "type": "8", "pnl": "-9"},
+                        {"ts": "5000", "type": "8", "pnl": "-0.5"},
+                        {"ts": "6000", "type": "2", "pnl": "-7"},
+                        {"ts": "9000", "type": "8", "pnl": "-3"}]
+
+        self.assertAlmostEqual(funding_within(Exchange(), "BTC-USDT-SWAP", 4000, 8000),
+                               -0.5, places=9)
 
 
 if __name__ == "__main__":

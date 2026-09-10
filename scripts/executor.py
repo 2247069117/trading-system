@@ -341,9 +341,19 @@ class Engine:
         fees = totals["fees"]
         funding = 0.0
         try:
-            for bill in self.exchange.bills(symbol, since=int(execution.get("entry_at", execution["created_at"])*1000)-1000):
-                if str(bill.get("type")) == "8":
-                    funding += float(bill.get("balChg") or 0)
+            entry_ms = int(float(execution.get("entry_at", execution["created_at"])) * 1000) - 1000
+            closed_ms = int(time.time() * 1000)
+            for bill in self.exchange.bills(symbol):
+                # Bills come newest-first with no usable timestamp filter, so the
+                # position's own window is applied here: only funding accrued while
+                # this position was open counts (issue #25: a 16-minute BTC trade
+                # absorbed -0.0182 USDT of funding from a position closed two days
+                # earlier).
+                if str(bill.get("type")) != "8":
+                    continue
+                stamp = int(bill.get("ts") or 0)
+                if entry_ms <= stamp <= closed_ms:
+                    funding += float(bill.get("pnl") or bill.get("balChg") or 0)
         except Exception as exc:
             self.store.event("settlement_warning", {"proposal_id": proposal_id, "reason": str(exc)})
         sign = 1 if execution["proposal"]["direction"] == "long" else -1

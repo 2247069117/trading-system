@@ -50,11 +50,12 @@ class SettlementContractValueTests(unittest.TestCase):
                 "counter_evidence": ["y"]}
 
     def _settle(self, proposal, entry, exit_, fee="-0.03", ct_mult="1",
-                instruments=True):
+                instruments=True, entry_at=1, funding_bills=()):
         class Exchange:
-            def __init__(self, proposal, entry, exit_, fee, ct_mult, instruments):
+            def __init__(self, proposal, entry, exit_, fee, ct_mult, instruments, funding_bills):
                 self.proposal, self.entry, self.exit = proposal, entry, exit_
                 self.fee, self.ct_mult, self.with_instruments = fee, ct_mult, instruments
+                self.funding_bills = list(funding_bills)
 
             def fills(self, symbol, since=None):
                 side = "buy" if self.proposal["direction"] == "long" else "sell"
@@ -64,8 +65,8 @@ class SettlementContractValueTests(unittest.TestCase):
                         {"clOrdId": "exit", "side": other, "fillSz": self.exit[0],
                          "fillPx": self.exit[1], "fee": self.fee}]
 
-            def bills(self, symbol, since=None):
-                return []
+            def bills(self, symbol=None, limit=100):
+                return list(self.funding_bills)
 
             def instruments(self):
                 if not self.with_instruments:
@@ -75,11 +76,11 @@ class SettlementContractValueTests(unittest.TestCase):
                         for symbol in CONTRACT_VALUES]
 
         store = Store(self.root)
-        exchange = Exchange(proposal, entry, exit_, fee, ct_mult, instruments)
+        exchange = Exchange(proposal, entry, exit_, fee, ct_mult, instruments, funding_bills)
         execution = {"id": "c" * 32, "proposal_id": proposal["proposal_id"],
                      "proposal": proposal, "entry_id": "entry", "stop_id": "stop",
-                     "orders": [{"client_id": "exit"}], "created_at": 1,
-                     "entry_at": 1, "entry_price": float(entry[1]),
+                     "orders": [{"client_id": "exit"}], "created_at": entry_at,
+                     "entry_at": entry_at, "entry_price": float(entry[1]),
                      "account_equity": 130.0}
         result = Engine(store, exchange, self.config)._settle(execution)
         return store, result
@@ -135,6 +136,25 @@ class SettlementContractValueTests(unittest.TestCase):
         proposal = self._proposal("BTC-USDT-SWAP", "long")
         store, result = self._settle(proposal, ("1", "100"), ("1", "110"))
         self.assertEqual(result["schema_version"], 3)
+        store.close()
+
+    def test_funding_only_counts_bills_inside_the_position_window(self):
+        proposal = self._proposal("BTC-USDT-SWAP", "short")
+        entry = 1788800000  # 2026-09-07T19:13:20Z
+        store, result = self._settle(
+            proposal, ("0.04", "79124"), ("0.04", "79187.4"),
+            entry_at=entry,
+            funding_bills=[
+                # An unrelated position closed two days earlier: same symbol, outside
+                # this position's lifetime. Summing "the newest bills for the symbol"
+                # absorbed this (-0.0182 USDT) into the trade (issue #25).
+                {"ts": str((entry - 2 * 86400) * 1000), "type": "8", "pnl": "-0.018161"},
+                {"ts": str((entry + 60) * 1000), "type": "8", "pnl": "-0.0005"},
+                # A funding bill that is not a funding bill at all.
+                {"ts": str((entry + 90) * 1000), "type": "2", "pnl": "-9.9"},
+            ])
+        self.assertAlmostEqual(result["funding"], -0.0005, places=9)
+        self.assertAlmostEqual(result["net_pnl"], -0.02536 - 0.06 - 0.0005, places=9)
         store.close()
 
 
