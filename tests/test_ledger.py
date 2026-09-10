@@ -84,7 +84,7 @@ class LedgerCheckTests(unittest.TestCase):
         self.assertTrue(within["ok"])
         self.assertEqual(self.store.events("alert"), [])
 
-        beyond = check(self.store, Rows([trade(NOW - 60_000, -0.62)]), {}, now_ms=NOW)
+        beyond = check(self.store, Rows([trade(NOW - 60_000, -0.53)]), {}, now_ms=NOW)
         self.assertEqual(beyond["severity"], "warning")
         self.assertFalse(beyond["ok"])
         alerts = self.store.events("alert")
