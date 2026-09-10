@@ -100,7 +100,7 @@ def transient_failure(store, root, config, kind, code, reason, details):
         try:
             # The circuit-breaker write must not wait for a trading tick that owns
             # runtime.lock. SQLite provides its own bounded writer serialization.
-            Engine(store, None, config).halt(reason)
+            Engine(store, None, config).halt(reason, kind=kind)
             halted = True
         except Exception as exc:
             # Keep the failure streak so the next watchdog poll retries the write.

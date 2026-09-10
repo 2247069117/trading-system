@@ -25,9 +25,15 @@ class Engine:
             raise ValueError("multiple active executions; manual reconciliation required")
         return active[0] if active else None
 
-    def halt(self, reason):
-        self.store.put("runtime", "halt", {"at": utcnow(), "reason": reason})
-        self.store.event("halt", {"reason": reason})
+    def halt(self, reason, kind="generic"):
+        """Fail closed, but record the cause so recovery can tell them apart.
+
+        kind="heartbeat" marks a halt raised because the supervisor heartbeat was
+        missing or late: the position then stays behind its exchange-native stop
+        instead of being flattened (issue #24). Every other kind flattens.
+        """
+        self.store.put("runtime", "halt", {"at": utcnow(), "reason": reason, "kind": kind})
+        self.store.event("halt", {"reason": reason, "kind": kind})
 
     def _strategy_metadata(self, execution):
         proposal = execution["proposal"]
@@ -583,9 +589,21 @@ class Engine:
             return e
         # Quote errors must not block time stops or the kill switch.
         held = time.time()-e["entry_at"]
-        if self.store.get("runtime", "halt"):
-            self._close(e, size, "circuit_breaker")
-            return e
+        halt = self.store.get("runtime", "halt")
+        if halt:
+            if halt.get("kind") == "heartbeat":
+                # A late heartbeat means the local runner is unreliable, not that the
+                # market moved. The position already carries a verified exchange-native
+                # stop that survives this process, so the halt blocks new entries
+                # without paying the spread on a panic close (issue #24).
+                if not e.get("heartbeat_halt_held"):
+                    e["heartbeat_halt_held"] = utcnow()
+                    self.save(e)
+                    self.store.event("position_held_during_heartbeat_halt",
+                                     {"execution_id": e["id"], "reason": halt.get("reason")})
+            else:
+                self._close(e, size, "circuit_breaker")
+                return e
         if held >= self.config["close_at_hours"]*3600:
             self._close(e, size, "time_close")
             return e
