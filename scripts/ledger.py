@@ -29,7 +29,7 @@ from common import Store, canonical, load_config, utcnow
 
 PAGE_LIMIT = 100
 DEFAULT_WINDOW_DAYS = 7
-DEFAULT_TOLERANCE = 0.02
+DEFAULT_TOLERANCE = 0.01
 
 
 def _amount(value):
