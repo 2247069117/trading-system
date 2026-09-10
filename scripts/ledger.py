@@ -13,8 +13,9 @@ Two details learned from the live endpoint (issue #25):
     rows are filtered by `ts` here;
   * funding lives in the `pnl` field of type-8 bills (`balChg` is 0 on newer rows).
 
-`ledger_since` in config pins the comparison start, so a locally booked history
-that legitimately lacks older trades is not reported as drift forever.
+`--set-since` pins the comparison start in the store (not in config, whose digest is
+`policy_hash`), so a locally booked history that legitimately lacks older trades is
+not reported as drift forever.
 """
 from __future__ import annotations
 
@@ -55,13 +56,27 @@ def epoch_ms(value):
     return int(moment.timestamp() * 1000)
 
 
-def window_start(config, now_ms=None, window_days=None, since=None):
-    """Compared window start: the later of `ledger_since` and the rolling window."""
+def window_start(store, now_ms=None, window_days=None, since=None):
+    """Compared window start: the later of the stored anchor and the rolling window.
+
+    The anchor lives in the store rather than in config: `policy_hash` is the digest
+    of config, so an operational knob placed there reads as a strategy change and
+    trips preflight (it did).
+    """
     now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
-    days = float(window_days if window_days is not None else config.get("ledger_window_days", DEFAULT_WINDOW_DAYS))
+    days = float(window_days if window_days is not None else DEFAULT_WINDOW_DAYS)
     rolling = int(now_ms - days * 86400_000)
-    anchor = epoch_ms(since if since is not None else config.get("ledger_since"))
+    if since is not None:
+        anchor = epoch_ms(since)
+    else:
+        anchor = epoch_ms((store.get("ledger", "since") or {}).get("since"))
     return max(rolling, anchor) if anchor else rolling
+
+
+def set_anchor(store, since):
+    """Pin the comparison start, so a book that never held older trades is not drift."""
+    store.put("ledger", "since", {"since": since, "at": utcnow()})
+    return store.get("ledger", "since") or {}
 
 
 def exchange_totals(exchange, since_ms, page_limit=PAGE_LIMIT):
@@ -101,7 +116,7 @@ def local_totals(store, since_ms):
 
 def check(store, exchange, config, window_days=None, tolerance=None, since=None, now_ms=None):
     tolerance = float(tolerance if tolerance is not None else config.get("ledger_drift_tolerance", DEFAULT_TOLERANCE))
-    since_ms = window_start(config, now_ms=now_ms, window_days=window_days, since=since)
+    since_ms = window_start(store, now_ms=now_ms, window_days=window_days, since=since)
     exchange_side = exchange_totals(exchange, since_ms)
     local_side = local_totals(store, since_ms)
     drift = exchange_side["total"] - local_side["total"]
@@ -126,12 +141,16 @@ def main():
     parser = argparse.ArgumentParser(description="对账：交易所账单 vs 本地结算")
     parser.add_argument("--window-days", type=float, help="滚动窗口天数（默认 7）")
     parser.add_argument("--tolerance", type=float, help="允许漂移的绝对值（USDT）")
-    parser.add_argument("--since", help="ISO 起点，覆盖配置里的 ledger_since")
+    parser.add_argument("--since", help="ISO 起点，本次运行临时覆盖锚点")
+    parser.add_argument("--set-since", help="把 ISO 起点写进 store 作为长期锚点")
     parser.add_argument("--json", action="store_true")
     arguments = parser.parse_args()
     config = load_config()
     store = Store()
     try:
+        if arguments.set_since:
+            print(canonical(set_anchor(store, arguments.set_since)))
+            return 0
         from okx import OKX
         report = check(store, OKX(config), config, arguments.window_days, arguments.tolerance, arguments.since)
     finally:
