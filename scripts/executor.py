@@ -342,7 +342,10 @@ class Engine:
             self.store.event("settlement_warning", {"proposal_id": proposal_id, "reason": str(exc)})
         sign = 1 if execution["proposal"]["direction"] == "long" else -1
         avg_entry = entry_notional / entry_qty if entry_qty else float(execution.get("entry_price") or 0)
-        gross = sign * (exit_notional - avg_entry * exit_qty)
+        # Fills are contract-denominated, so the price difference is scaled by the
+        # contract value before it becomes a quote-currency amount (issue #23).
+        ct_val, ct_val_assumed = self._contract_value(symbol)
+        gross = sign * ct_val * (exit_notional - avg_entry * exit_qty)
         net = gross + fees + funding
         equity = float(execution.get("account_equity") or 0)
         strategy_id, strategy_version, strategy_hash = self._strategy_metadata(execution)
@@ -356,11 +359,14 @@ class Engine:
             settlement_status = "pending_entry_fills"
         else:
             settlement_status = "pending_exchange_fills"
-        result = {"schema_version": 2, "proposal_id": proposal_id, "execution_id": execution["id"],
+        result = {"schema_version": 3, "proposal_id": proposal_id, "execution_id": execution["id"],
                   "strategy_id": strategy_id, "strategy_version": strategy_version,
                   "strategy_hash": strategy_hash, "symbol": symbol,
                   "direction": execution["proposal"]["direction"], "entry_qty": entry_qty,
                   "exit_qty": exit_qty, "avg_entry_price": avg_entry,
+                  # Quantities stay in exchange units (contracts); the PnL amounts
+                  # below are quote currency and already scaled by ct_val.
+                  "qty_unit": "contract", "ct_val": ct_val, "ct_val_assumed": ct_val_assumed,
                   "gross_pnl": gross, "fees": fees, "funding": funding, "net_pnl": net,
                   "net_pnl_pct": net/equity if equity else None, "mfe_pct": execution.get("mfe_pct", 0.0),
                   "mae_pct": execution.get("mae_pct", 0.0), "exit_reason": execution.get("exit_reason", "unknown"),
@@ -382,6 +388,31 @@ class Engine:
         if not 60 <= value <= 86400:
             raise ValueError("TRADING_SETTLEMENT_GAP_SECONDS must be between 60 and 86400")
         return value
+
+    def _contract_value(self, symbol):
+        """Quote-currency multiplier for one contract of `symbol`.
+
+        OKX reports `fillSz` in contracts, so a price difference only becomes a
+        PnL amount after multiplying by `ctVal * ctMult`. Skipping that factor
+        scaled results by the wrong factor in both directions (issue #23: -100x on
+        BTC-USDT-SWAP, +100x on XRP-USDT-SWAP, exact only where ctVal happened to
+        be 1). It is read from the exchange rather than assumed; a lookup failure
+        is recorded instead of silently producing a plausible-looking number.
+        """
+        try:
+            instrument = next((i for i in self.exchange.instruments()
+                               if i.get("instId") == symbol), None)
+            value = (float((instrument or {}).get("ctVal") or 0)
+                     * float((instrument or {}).get("ctMult") or 1))
+            if value > 0:
+                return value, False
+            reason = f"instrument {symbol} carries no usable ctVal"
+        except Exception as exc:
+            reason = f"instrument lookup failed: {exc}"
+        self.store.event("settlement_warning",
+                         {"symbol": symbol, "reason": str(reason)[:200],
+                          "impact": "pnl assumed one base unit per contract"})
+        return 1.0, True
 
     def _estimate_settlement(self, execution, pending):
         """Last-resort ledger entry from the flat account's equity delta (issue #17).
