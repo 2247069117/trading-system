@@ -5,6 +5,7 @@ import math
 import os
 import sqlite3
 import tempfile
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -71,37 +72,60 @@ def save_json(path, value):
             os.unlink(temporary)
 
 
+def _lock_stream(stream):
+    """Take the non-blocking exclusive lock on an open runtime.lock stream."""
+    if os.name == "nt":
+        import msvcrt
+        stream.seek(0)
+        if not stream.read(1):
+            stream.write(b"0")
+            stream.flush()
+        stream.seek(0)
+        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock_stream(stream):
+    """Release the lock; the lock file itself is never deleted."""
+    if os.name == "nt":
+        import msvcrt
+        stream.seek(0)
+        msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(stream, fcntl.LOCK_UN)
+
+
 @contextmanager
-def state_lock(root=ROOT):
-    """OS releases the advisory lock after a crash; never delete the lock file."""
+def state_lock(root=ROOT, attempts=1, delay=1.0):
+    """Take the exclusive runtime state lock, retrying a transient collision.
+
+    OS releases the advisory lock after a crash; never delete the lock file. The
+    lock is neither reentrant nor blocking, so a caller that needs a *second*
+    critical section (a review releases the lock while it collects evidence) can
+    collide with a concurrent tick and would otherwise fail immediately. With
+    `attempts` > 1 a collision is retried with a linearly growing `delay`
+    (delay * attempt seconds) before StateLockBusy is raised; the default single
+    attempt preserves the non-blocking behaviour every other caller relies on.
+    """
+    attempts = max(1, int(attempts))
     path = Path(root) / "state" / "runtime.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as stream:
-        if os.name == "nt":
-            import msvcrt
-            stream.seek(0)
-            if not stream.read(1):
-                stream.write(b"0")
-                stream.flush()
-            stream.seek(0)
+        for attempt in range(1, attempts + 1):
             try:
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                _lock_stream(stream)
+                break
             except OSError as exc:
-                raise StateLockBusy("runtime state lock is busy") from exc
-        else:
-            import fcntl
-            try:
-                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                raise StateLockBusy("runtime state lock is busy") from exc
+                if attempt >= attempts:
+                    raise StateLockBusy("runtime state lock is busy") from exc
+                time.sleep(delay * attempt)
         try:
             yield
         finally:
-            if os.name == "nt":
-                stream.seek(0)
-                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(stream, fcntl.LOCK_UN)
+            _unlock_stream(stream)
 
 
 class Store:

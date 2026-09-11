@@ -20,6 +20,18 @@ from alert import emit
 from strategy_registry import identity_drift, register, strategy_key
 
 
+# A review sets `preparing`, drops the lock to collect evidence and then
+# re-acquires it to move the record to `reviewing`. That second acquisition is
+# not covered by the evidence try/except: a collision there used to kill the
+# process with a traceback and strand the record in `preparing`. The Verifier
+# monitor only surfaces `pending` proposals, so nothing retried it: the signal
+# expired unused at its TTL, and while it sat in `preparing` it also counted as
+# a cooldown source, blocking a fresh proposal for the same symbol/direction.
+# Retry briefly, then reject the record explicitly instead of leaving it stuck.
+REVIEW_LOCK_ATTEMPTS = 5
+REVIEW_LOCK_RETRY_DELAY = 2.0
+
+
 class Heartbeat:
     """Refresh process liveness independently of the serialized trading tick."""
 
@@ -298,7 +310,8 @@ class Supervisor:
                 self.store.event("rejected", {"proposal_id": p["proposal_id"], "reason": reason})
 
     def review(self, pid):
-        with state_lock(self.store.root):
+        with state_lock(self.store.root, attempts=REVIEW_LOCK_ATTEMPTS,
+                        delay=REVIEW_LOCK_RETRY_DELAY):
             self.expire()
             record = self.store.get("proposal", pid)
             if not record or record["state"] != "pending":
@@ -318,13 +331,30 @@ class Supervisor:
             record.update(state="rejected", rejection="review_gate", gate=gate)
             self.store.put("proposal", pid, record)
             return record
-        with state_lock(self.store.root):
+        try:
+            with state_lock(self.store.root, attempts=REVIEW_LOCK_ATTEMPTS,
+                            delay=REVIEW_LOCK_RETRY_DELAY):
+                current = self.store.get("proposal", pid)
+                if current["state"] != "preparing":
+                    raise ValueError("review expired during evidence preparation")
+                record.update(state="reviewing", review_id=uuid.uuid4().hex, review_started_at=time.time(),
+                              review_snapshot_id=s["snapshot_id"])
+                self.store.put("proposal", pid, record)
+        except StateLockBusy as exc:
+            # Fail closed: a record left in `preparing` is invisible to the monitor,
+            # consumes the symbol/direction cooldown and loses the signal silently
+            # when its TTL expires. Reject it explicitly instead.
             current = self.store.get("proposal", pid)
-            if current["state"] != "preparing":
-                raise ValueError("review expired during evidence preparation")
-            record.update(state="reviewing", review_id=uuid.uuid4().hex, review_started_at=time.time(),
-                          review_snapshot_id=s["snapshot_id"])
-            self.store.put("proposal", pid, record)
+            if current and current.get("state") == "preparing":
+                current.update(state="rejected", rejection="review_lock_busy")
+                self.store.put("proposal", pid, current)
+                self.store.event("review_lock_busy", {"proposal_id": pid,
+                                                      "symbol": current["proposal"]["symbol"],
+                                                      "attempts": REVIEW_LOCK_ATTEMPTS})
+                emit(self.store, "warning", "review_lock_busy",
+                     "verifier review could not re-acquire the runtime lock; proposal failed closed",
+                     {"proposal_id": pid, "attempts": REVIEW_LOCK_ATTEMPTS})
+            raise ValueError("review lock busy: proposal was rejected as review_lock_busy; treat it as unavailable and skip") from exc
         return {"proposal": record["proposal"], "proposal_hash": record["hash"], "review_id": record["review_id"],
                 "independent_snapshot": s, "gate": gate, "policy": self.config}
 
