@@ -13,9 +13,19 @@ Two details learned from the live endpoint (issue #25):
     rows are filtered by `ts` here;
   * funding lives in the `pnl` field of type-8 bills (`balChg` is 0 on newer rows).
 
+Two alignments learned from the 2026-09-13 false alarm, both about the two sides
+being cut by different clocks (`ts` for bills, `closed_at` for local trades):
+  * a rolling cut inside the book drops the entry fee and early funding of a trade
+    the local side still counts in full, so the stored anchor (where the book
+    begins) wins over the rolling window;
+  * an execution still open has already been billed by the exchange but is not
+    booked locally until it settles, so its own bills are taken off both sides
+    until the settlement lands.
+
 `--set-since` pins the comparison start in the store (not in config, whose digest is
 `policy_hash`), so a locally booked history that legitimately lacks older trades is
-not reported as drift forever.
+not reported as drift forever. A window that outgrows a single bills page still
+reports `unknown` rather than a guess.
 """
 from __future__ import annotations
 
@@ -28,8 +38,10 @@ from alert import emit
 from common import Store, canonical, load_config, utcnow
 
 PAGE_LIMIT = 100
+PAGE_CAP = 20  # bills pages per check: far past the 7-day floor, still bounded
 DEFAULT_WINDOW_DAYS = 7
 DEFAULT_TOLERANCE = 0.01
+ENTRY_SLACK_MS = 60_000  # an entry bill lands at the fill, a moment after entry_at
 
 
 def _amount(value):
@@ -57,7 +69,15 @@ def epoch_ms(value):
 
 
 def window_start(store, now_ms=None, window_days=None, since=None):
-    """Compared window start: the later of the stored anchor and the rolling window.
+    """Compared window start: the book's anchor, or the rolling window without one.
+
+    The anchor wins over the rolling window on purpose: both sides of the check are
+    cut by different clocks (bills by their own `ts`, local trades by `closed_at`),
+    so a rolling cut inside the book drops the entry fee and early funding of a trade
+    the local side still counts in full and the difference reads as drift. That is
+    exactly what happened on 2026-09-13, one week after the anchor was pinned: the
+    7-day window slid past it and 0.0101 USDT of already-booked bills fell out. The
+    rolling window applies where no anchor pins the book's start.
 
     The anchor lives in the store rather than in config: `policy_hash` is the digest
     of config, so an operational knob placed there reads as a strategy change and
@@ -70,7 +90,7 @@ def window_start(store, now_ms=None, window_days=None, since=None):
         anchor = epoch_ms(since)
     else:
         anchor = epoch_ms((store.get("ledger", "since") or {}).get("since"))
-    return max(rolling, anchor) if anchor else rolling
+    return anchor if anchor else rolling
 
 
 def set_anchor(store, since):
@@ -79,9 +99,42 @@ def set_anchor(store, since):
     return store.get("ledger", "since") or {}
 
 
-def exchange_totals(exchange, since_ms, page_limit=PAGE_LIMIT):
-    """Trade PnL, fees and funding the exchange's own bills report in the window."""
-    rows = exchange.bills(None, limit=page_limit)
+def bills_covering(exchange, since_ms, page_limit=PAGE_LIMIT, max_pages=PAGE_CAP):
+    """Bills back to the window start, paging into the past by `billId`.
+
+    The anchor-first window grows without bound, so one page no longer covers it: a
+    page whose oldest row is still newer than the window start pages further back.
+    An empty page means the account's history ends there and the window is covered;
+    running out of pages before that is `truncated`, which the caller reports as
+    `unknown` — a window that was not fully read is not a healthy one.
+    """
+    rows, cursor = [], None
+    for _ in range(max_pages):
+        batch = exchange.bills(None, limit=page_limit, after=cursor)
+        if not batch:
+            return {"rows": rows, "truncated": False}
+        rows.extend(batch)
+        oldest = min(int(row.get("ts") or 0) for row in batch)
+        if oldest <= since_ms:
+            return {"rows": rows, "truncated": False}
+        identifiers = [str(row["billId"]) for row in batch if row.get("billId")]
+        following = min(identifiers, key=int) if identifiers else None
+        if not following or following == cursor:
+            return {"rows": rows, "truncated": True}
+        cursor = following
+        time.sleep(0.12)
+    return {"rows": rows, "truncated": True}
+
+
+def exchange_totals(exchange, since_ms, page_limit=PAGE_LIMIT, max_pages=PAGE_CAP, rows=None, truncated=False):
+    """Trade PnL, fees and funding the exchange's own bills report in the window.
+
+    `rows` lets the caller read the bills once and reuse them for the unsettled
+    attribution; passing none reads them here, with the same page budget.
+    """
+    if rows is None:
+        page = bills_covering(exchange, since_ms, page_limit, max_pages)
+        rows, truncated = page["rows"], page["truncated"]
     realized = fees = funding = 0.0
     trades = 0
     for row in rows:
@@ -94,8 +147,6 @@ def exchange_totals(exchange, since_ms, page_limit=PAGE_LIMIT):
             fees += _amount(row.get("fee")) + _amount(row.get("fundingFee"))
         elif kind == "8":
             funding += _amount(row.get("pnl")) or _amount(row.get("balChg"))
-    oldest = min((int(row.get("ts") or 0) for row in rows), default=0)
-    truncated = len(rows) >= page_limit and oldest > since_ms
     return {"bills": trades, "realized": realized, "fees": fees, "funding": funding,
             "total": realized + fees + funding, "truncated": truncated}
 
@@ -114,15 +165,58 @@ def local_totals(store, since_ms):
     return {"trades": trades, "total": total}
 
 
-def check(store, exchange, config, window_days=None, tolerance=None, since=None, now_ms=None):
+def unsettled_totals(store, since_ms, rows, active=None):
+    """Exchange flows of executions the local book has not settled yet.
+
+    A trade enters the book only when its execution closes, while the exchange bills
+    its fills the moment they happen: an open position's entry fee, funding and any
+    partial-close PnL sit on the exchange side alone and read as drift. Attribute
+    those bills to the executions that are still open and take them off both sides,
+    so a live position does not look like a bookkeeping error.
+
+    The caller reads the bills once and hands them to both sides of the check.
+    """
+    if active is None:
+        active = [e for e in store.all("execution") if e.get("state") == "active"]
+    if not active:
+        return {"executions": 0, "total": 0.0}
+    total = 0.0
+    claimed = set()
+    for execution in active:
+        symbol = (execution.get("proposal") or {}).get("symbol")
+        opened = execution.get("entry_at") or execution.get("created_at")
+        if not symbol or not opened:
+            continue
+        started_ms = max(since_ms, int(float(opened) * 1000) - ENTRY_SLACK_MS)
+        for index, row in enumerate(rows):
+            if index in claimed or int(row.get("ts") or 0) < started_ms:
+                continue
+            if row.get("instId") != symbol:
+                continue
+            claimed.add(index)
+            kind = str(row.get("type"))
+            if kind == "2":
+                total += _amount(row.get("pnl")) + _amount(row.get("fee")) + _amount(row.get("fundingFee"))
+            elif kind == "8":
+                total += _amount(row.get("pnl")) or _amount(row.get("balChg"))
+    return {"executions": len(active), "total": total}
+
+
+def check(store, exchange, config, window_days=None, tolerance=None, since=None, now_ms=None,
+          page_limit=PAGE_LIMIT, max_pages=PAGE_CAP):
     tolerance = float(tolerance if tolerance is not None else config.get("ledger_drift_tolerance", DEFAULT_TOLERANCE))
     since_ms = window_start(store, now_ms=now_ms, window_days=window_days, since=since)
-    exchange_side = exchange_totals(exchange, since_ms)
+    page = bills_covering(exchange, since_ms, page_limit, max_pages)
+    exchange_side = exchange_totals(exchange, since_ms, page_limit, max_pages,
+                                    rows=page["rows"], truncated=page["truncated"])
+    unsettled = unsettled_totals(store, since_ms, page["rows"])
     local_side = local_totals(store, since_ms)
-    drift = exchange_side["total"] - local_side["total"]
-    report = {"schema_version": 1, "checked_at": utcnow(), "since_ms": since_ms,
+    settled_exchange = exchange_side["total"] - unsettled["total"]
+    drift = settled_exchange - local_side["total"]
+    report = {"schema_version": 2, "checked_at": utcnow(), "since_ms": since_ms,
               "since": datetime.fromtimestamp(since_ms / 1000, tz=timezone.utc).isoformat(),
-              "tolerance": tolerance, "exchange": exchange_side, "local": local_side,
+              "tolerance": tolerance, "exchange": exchange_side, "unsettled": unsettled,
+              "settled_exchange": settled_exchange, "local": local_side,
               "drift": drift, "severity": "ok", "ok": True}
     if exchange_side["truncated"]:
         report.update({"severity": "unknown", "ok": False,
@@ -133,7 +227,8 @@ def check(store, exchange, config, window_days=None, tolerance=None, since=None,
     if not report["ok"] and report["severity"] != "unknown":
         emit(store, report["severity"], "ledger_drift",
              f"本地结算与交易所账单相差 {drift:+.4f} USDT（自 {report['since'][:10]} 起）",
-             {"drift": drift, "tolerance": tolerance, "exchange": exchange_side, "local": local_side})
+             {"drift": drift, "tolerance": tolerance, "exchange": exchange_side,
+              "unsettled": unsettled, "local": local_side})
     return report
 
 

@@ -118,17 +118,22 @@ class OKX:
             params["before"] = str(since)
         return self.request("GET", "/api/v5/trade/fills", params, private=True)
 
-    def bills(self, symbol=None, limit=100):
+    def bills(self, symbol=None, limit=100, after=None):
         """Recent account bills, newest first.
 
         This endpoint pages by `billId` (`after`/`before`), not by timestamp: a
         millisecond value passed there is not a filter and quietly returns an
         unfiltered page, which is how funding from an unrelated position leaked
         into settlement (issue #25). Callers filter by `ts` themselves.
+
+        `after` walks into the past: it returns bills older than that billId, so a
+        caller can page back until its own window start is covered.
         """
         params = {"instType": "SWAP", "ccy": "USDT", "limit": str(limit)}
         if symbol:
             params["instId"] = symbol
+        if after:
+            params["after"] = str(after)
         return self.request("GET", "/api/v5/account/bills", params, private=True)
 
     def pending_orders(self):
