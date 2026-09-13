@@ -24,8 +24,10 @@ being cut by different clocks (`ts` for bills, `closed_at` for local trades):
 
 `--set-since` pins the comparison start in the store (not in config, whose digest is
 `policy_hash`), so a locally booked history that legitimately lacks older trades is
-not reported as drift forever. A window that outgrows a single bills page still
-reports `unknown` rather than a guess.
+not reported as drift forever. With the anchor winning over the rolling window the
+comparison reaches past the live bills endpoint's ~7-day retention, so the reader
+continues into `/account/bills-archive`; a window that outgrows the page budget
+still reports `unknown` rather than a guess.
 """
 from __future__ import annotations
 
@@ -99,30 +101,48 @@ def set_anchor(store, since):
     return store.get("ledger", "since") or {}
 
 
-def bills_covering(exchange, since_ms, page_limit=PAGE_LIMIT, max_pages=PAGE_CAP):
-    """Bills back to the window start, paging into the past by `billId`.
+def _oldest_identifier(rows):
+    """The lowest billId in a batch: the cursor for paging further into the past."""
+    identifiers = [str(row["billId"]) for row in rows if row.get("billId")]
+    return min(identifiers, key=int) if identifiers else None
 
-    The anchor-first window grows without bound, so one page no longer covers it: a
-    page whose oldest row is still newer than the window start pages further back.
-    An empty page means the account's history ends there and the window is covered;
-    running out of pages before that is `truncated`, which the caller reports as
-    `unknown` — a window that was not fully read is not a healthy one.
+
+def bills_covering(exchange, since_ms, page_limit=PAGE_LIMIT, max_pages=PAGE_CAP):
+    """Bills back to the window start, paging the live endpoint then the archive.
+
+    `/account/bills` keeps only about a week, so a window that reaches past it must
+    continue in `/account/bills-archive` — reading one source and treating its empty
+    page as the end of history silently drops the oldest rows of the window, which
+    then read as drift. Both endpoints page by `billId` in the same id space, so the
+    collection continues from the oldest id already read and never re-reads a bill.
+
+    Cursors walk into the past, so covering the window means reaching a `ts` at or
+    before `since_ms`. Exhausting the page budget first is `truncated`, which the
+    caller reports as `unknown` — a window that was not fully read is not healthy.
     """
     rows, cursor = [], None
-    for _ in range(max_pages):
-        batch = exchange.bills(None, limit=page_limit, after=cursor)
-        if not batch:
-            return {"rows": rows, "truncated": False}
-        rows.extend(batch)
-        oldest = min(int(row.get("ts") or 0) for row in batch)
-        if oldest <= since_ms:
-            return {"rows": rows, "truncated": False}
-        identifiers = [str(row["billId"]) for row in batch if row.get("billId")]
-        following = min(identifiers, key=int) if identifiers else None
-        if not following or following == cursor:
-            return {"rows": rows, "truncated": True}
-        cursor = following
-        time.sleep(0.12)
+    for source, is_last in ((exchange.bills, False), (exchange.bills_archive, True)):
+        pages = 0
+        while pages < max_pages:
+            pages += 1
+            batch = source(None, limit=page_limit, after=cursor)
+            if not batch:
+                if is_last:
+                    return {"rows": rows, "truncated": False}  # no older history exists
+                cursor = _oldest_identifier(rows)
+                if cursor is None and rows:
+                    return {"rows": rows, "truncated": True}  # cannot page deeper safely
+                break
+            rows.extend(batch)
+            if min(int(row.get("ts") or 0) for row in batch) <= since_ms:
+                return {"rows": rows, "truncated": False}
+            following = _oldest_identifier(batch)
+            if not following or following == cursor:
+                return {"rows": rows, "truncated": True}
+            cursor = following
+            time.sleep(0.12)
+        else:
+            return {"rows": rows, "truncated": True}  # page budget spent, window not reached
     return {"rows": rows, "truncated": True}
 
 

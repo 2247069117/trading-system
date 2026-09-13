@@ -15,17 +15,33 @@ NOW = epoch_ms("2026-09-10T00:00:00+00:00")
 class Rows:
     """Exchange stub: the bills endpoint returns the newest page, unfiltered.
 
-    `after` pages into the past by billId, exactly as the live endpoint does.
+    `after` pages into the past by billId, exactly as the live endpoint does. With
+    `retention_ms` set, the live endpoint serves only bills newer than it and the
+    rest live in the archive — the ~7-day split the real account has.
     """
 
-    def __init__(self, rows):
+    def __init__(self, rows, retention_ms=None):
         self.rows = rows
+        self.retention_ms = retention_ms
         self.pages = 0
+        self.archive_pages = 0
+
+    @staticmethod
+    def _page(pool, limit, after):
+        rows = pool if after is None else [r for r in pool if int(r.get("billId") or 0) < int(after)]
+        return rows[:limit]
 
     def bills(self, symbol=None, limit=100, after=None):
         self.pages += 1
-        rows = self.rows if after is None else [r for r in self.rows if int(r.get("billId") or 0) < int(after)]
-        return rows[:limit]
+        pool = self.rows if self.retention_ms is None else [
+            r for r in self.rows if int(r.get("ts") or 0) >= self.retention_ms]
+        return self._page(pool, limit, after)
+
+    def bills_archive(self, symbol=None, limit=100, after=None):
+        self.archive_pages += 1
+        pool = [] if self.retention_ms is None else [
+            r for r in self.rows if int(r.get("ts") or 0) < self.retention_ms]
+        return self._page(pool, limit, after)
 
 
 def trade(ts, pnl, fee="0"):
@@ -204,6 +220,49 @@ class LedgerCheckTests(unittest.TestCase):
         page = bills_covering(rows, since_ms=NOW - 30 * 86400_000)
         self.assertFalse(page["truncated"])
         self.assertEqual(len(page["rows"]), 1)
+
+    def test_bills_older_than_the_live_endpoint_are_read_from_the_archive(self):
+        """2026-09-13 (second false alarm): the live endpoint keeps ~7 days only."""
+        late = epoch_ms("2026-09-13T17:00:00+00:00")
+        retention = late - 7 * 86400_000
+        entry = epoch_ms("2026-09-06T07:17:57+00:00")   # older than retention
+        close = epoch_ms("2026-09-09T07:00:00+00:00")
+        self.assertLess(entry, retention)
+        self.assertGreater(close, retention)
+        self.store.put("trade_result", "a" * 32,
+                       {"closed_at": "2026-09-09T07:00:00+00:00", "net_pnl": -0.06})
+        rows = Rows([trade(close, -0.05, "-0.0016"), trade(entry, 0, "-0.0084")],
+                    retention_ms=retention)
+        report = check(self.store, rows, {}, now_ms=late)
+        self.assertGreater(rows.archive_pages, 0)          # the archive was consulted
+        self.assertEqual(report["severity"], "ok")
+        self.assertAlmostEqual(report["drift"], 0.0, places=9)
+
+    def test_a_missing_older_bill_is_still_reported_as_drift(self):
+        """The archive must be read, not trusted: a gap remains a gap."""
+        late = epoch_ms("2026-09-13T17:00:00+00:00")
+        retention = late - 7 * 86400_000
+        close = epoch_ms("2026-09-09T07:00:00+00:00")
+        self.store.put("trade_result", "a" * 32,
+                       {"closed_at": "2026-09-09T07:00:00+00:00", "net_pnl": -0.12})
+        # Only the closing bill exists anywhere; the entry fee is genuinely missing,
+        # so the local trade settles to -0.12 while the exchange can only show
+        # -0.0516 and the 0.0684 gap must still be reported.
+        rows = Rows([trade(close, -0.05, "-0.0016")], retention_ms=retention)
+        report = check(self.store, rows, {}, now_ms=late)
+        self.assertEqual(report["severity"], "warning")
+        self.assertAlmostEqual(report["drift"], 0.0684, places=9)
+
+    def test_the_archive_continues_from_the_oldest_id_already_read(self):
+        late = epoch_ms("2026-09-13T17:00:00+00:00")
+        retention = late - 7 * 86400_000
+        pool = [trade(retention + index * 60_000, -0.01, "-0.001") for index in range(150)]
+        pool += [trade(epoch_ms("2026-09-06T00:00:00+00:00"), 0, "-0.5")]
+        rows = Rows(pool, retention_ms=retention)
+        page = bills_covering(rows, since_ms=epoch_ms("2026-09-06T00:00:00+00:00"), page_limit=100)
+        self.assertFalse(page["truncated"])
+        identifiers = [str(r["billId"]) for r in page["rows"]]
+        self.assertEqual(len(identifiers), len(set(identifiers)))  # no bill read twice
 
 
 if __name__ == "__main__":

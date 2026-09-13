@@ -118,8 +118,16 @@ class OKX:
             params["before"] = str(since)
         return self.request("GET", "/api/v5/trade/fills", params, private=True)
 
+    def _bills(self, path, symbol=None, limit=100, after=None):
+        params = {"instType": "SWAP", "ccy": "USDT", "limit": str(limit)}
+        if symbol:
+            params["instId"] = symbol
+        if after:
+            params["after"] = str(after)
+        return self.request("GET", path, params, private=True)
+
     def bills(self, symbol=None, limit=100, after=None):
-        """Recent account bills, newest first.
+        """Recent account bills, newest first — only about the last 7 days.
 
         This endpoint pages by `billId` (`after`/`before`), not by timestamp: a
         millisecond value passed there is not a filter and quietly returns an
@@ -127,14 +135,20 @@ class OKX:
         into settlement (issue #25). Callers filter by `ts` themselves.
 
         `after` walks into the past: it returns bills older than that billId, so a
-        caller can page back until its own window start is covered.
+        caller can page back until its own window start is covered. Rows older than
+        roughly a week are dropped from this endpoint entirely — continue in
+        `bills_archive()`, which shares the id space.
         """
-        params = {"instType": "SWAP", "ccy": "USDT", "limit": str(limit)}
-        if symbol:
-            params["instId"] = symbol
-        if after:
-            params["after"] = str(after)
-        return self.request("GET", "/api/v5/account/bills", params, private=True)
+        return self._bills("/api/v5/account/bills", symbol, limit, after)
+
+    def bills_archive(self, symbol=None, limit=100, after=None):
+        """Bills past the live endpoint's ~7-day window, same paging rules.
+
+        The live endpoint drops rows after about a week, so a comparison window
+        that reaches further back must read them here or its oldest rows silently
+        vanish from the check and read as drift (they did on 2026-09-13).
+        """
+        return self._bills("/api/v5/account/bills-archive", symbol, limit, after)
 
     def pending_orders(self):
         return self.request("GET", "/api/v5/trade/orders-pending", {"instType": "SWAP"}, private=True)
