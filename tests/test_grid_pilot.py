@@ -67,6 +67,17 @@ class GridExchange:
         return self.history
 
 
+class ListEnvelopeExchange(GridExchange):
+    """grid_create as the live endpoint answers: the raw one-element data list.
+
+    The stub above returns the unwrapped row, which is what `okx.grid_create` now
+    hands back — but the write path itself must survive either shape.
+    """
+
+    def grid_create(self, body):  # type: ignore[override]  # deliberately the raw envelope
+        return [super().grid_create(body)]
+
+
 def regime_record(label, age=0.0):
     created = datetime.fromtimestamp(time.time() - age, timezone.utc).isoformat()
     return {"schema_version": 1, "created_at": created, "state": "assessed", "label": label,
@@ -146,6 +157,23 @@ class GridPilotTests(unittest.TestCase):
         self.assertLess(float(body["minPx"]), 60000.0)
         self.assertGreater(float(body["maxPx"]), 60000.0)
         self.assertEqual(store.get("grid", body["algoClOrdId"])["state"], "running")
+        store.close()
+
+    def test_a_list_shaped_create_response_still_converges_the_record(self):
+        """2026-09-14: the live envelope crashed the open after the grid was already live.
+
+        The write succeeded on the exchange, the local record stayed `requested`, and
+        only a `sync` linked the algo id afterwards.
+        """
+        store = self.store()
+        exchange = ListEnvelopeExchange()
+        with patch.dict(os.environ, {"TRADING_GRID_ENABLE_LIVE": "YES"}):
+            opened = open_grid(store, exchange, self.config, self.policy, confirm=True)
+        self.assertEqual(opened["action"], "opened")
+        body = exchange.created[0]
+        record = store.get("grid", body["algoClOrdId"])
+        self.assertEqual(record["state"], "running")
+        self.assertEqual(record["algo_id"], "algo-1")
         store.close()
 
     def test_open_holds_outside_the_flat_regime(self):

@@ -179,7 +179,9 @@ class OKX:
 
     # --- isolated grid pilot (issue #18); never used by the v2 engine ---
     def grid_create(self, body):
-        return self.request("POST", "/api/v5/tradingBot/grid/order-algo", body=body, private=True)
+        # Like place_order: the data list of a write is unwrapped, so callers can
+        # read the algo id without knowing the envelope shape.
+        return self.request("POST", "/api/v5/tradingBot/grid/order-algo", body=body, private=True)[0]
 
     def grid_pending(self, algo_ord_type, inst_id=None):
         params = {"algoOrdType": algo_ord_type}

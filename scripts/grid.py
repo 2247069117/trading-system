@@ -281,6 +281,19 @@ def plan(store, exchange, config, value, now=None):
     return result
 
 
+def write_row(response):
+    """The single row of a write response, whether or not the envelope was unwrapped.
+
+    `okx` unwraps write responses (see `place_order`), but this path must never raise
+    after the exchange has accepted an order: on 2026-09-14 a list-shaped create
+    response crashed the open between the write and the record update, leaving the
+    local record `requested` while the exchange already ran the grid.
+    """
+    if isinstance(response, list):
+        response = response[0] if response else {}
+    return response or {}
+
+
 def open_grid(store, exchange, config, value, now=None, confirm=False):
     prepared = plan(store, exchange, config, value, now)
     if prepared["action"] != "open":
@@ -316,8 +329,8 @@ def open_grid(store, exchange, config, value, now=None, confirm=False):
         store.put("grid", client_id, record)
         store.event("grid_rejected", record)
         return {**prepared, "action": "rejected", "reason": str(exc)[:300], "record": record}
-    record.update(state="running", response=response, at=utcnow(),
-                  algo_id=(response or {}).get("algoId"))
+    row = write_row(response)
+    record.update(state="running", response=row, at=utcnow(), algo_id=row.get("algoId"))
     store.put("grid", client_id, record)
     store.event("grid_opened", record)
     emit(store, "warning", "grid_opened", "grid pilot opened",
