@@ -1,6 +1,15 @@
 # Hermes trading system v2
 
-This is a fail-closed proposal, review and execution workflow for OKX USDT linear swaps. Models are untrusted workers: they produce proposal or verdict JSON, while deterministic Python code validates, approves, sizes and reconciles orders.
+A fail-closed proposal, review and execution workflow for OKX USDT linear swaps. Models are
+untrusted workers: they produce proposal or verdict JSON, while deterministic Python code
+validates, approves, sizes and reconciles orders.
+
+**Model choice is entirely yours.** Nothing in this repository is bound to a specific vendor or
+model name — the workers only need to read a prompt file, run a CLI, and write one JSON object.
+Use a cheap fast model for the proposer and executors and a stronger reasoning model for the
+verifier if you like, or a single model for all of them; the deterministic layer enforces the
+same contract either way. See `README_HERMES.md` for the full deployment runbook, including the
+complete list of cron jobs to create.
 
 The tracked default is `demo`. A live deployment must set both `TRADING_MODE=live` and `TRADING_ENABLE_LIVE=YES` (or maintain an explicit deployment-only `mode: live` configuration). Keep credentials in the Hermes environment using `OKX_DEMO_API_KEY`, `OKX_DEMO_SECRET_KEY`, `OKX_DEMO_PASSPHRASE` (or the `OKX_LIVE_*` equivalents). Nothing in this repository contains credentials.
 
@@ -145,5 +154,10 @@ Unit tests are deployment-independent: they read `tests/fixtures/config.json` an
 - `scripts/strategist.py`: advisory parameter candidate generator feeding replay and the registry.
 - `scripts/cleanup.py`: dry-run-by-default repository hygiene. It lists (or with `--apply` deletes) untracked agent scratch files matching the ignored patterns and archives mailbox files whose ingest marker already exists.
 - `scripts/executor.py`: idempotent order reconciliation and circuit breakers.
+- `cron/`: the scheduler-side scripts (monitors, wrappers, self-tests). The cron scheduler
+  resolves `script`/`monitor` names against `$HERMES_HOME/scripts/`, not against a job's
+  `workdir`, so copy these into that directory and re-copy after any `git pull`. All of them
+  resolve the checkout through `TRADING_SYSTEM_ROOT`. See `README_HERMES.md` §1-2 for the copy
+  step and the full cron job table.
 
 Run `python -m unittest discover -s tests -v` before deployment. Start with paper trading and verify fills, stops, partial fills, restarts, API outages and daily drawdown handling before changing to live mode.

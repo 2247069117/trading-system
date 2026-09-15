@@ -1,25 +1,301 @@
-# Hermes runbook
+# Hermes deployment runbook
 
-This repository is a risk-controlled workflow, not a standalone exchange client. Hermes must run the proposer and verifier as untrusted workers, then invoke `scripts/supervisor.py` for the deterministic promotion step. No model may call an order tool directly.
+This repository is a risk-controlled workflow, not a standalone exchange client. Hermes runs
+the model workers (proposer, verifier, advisors) as **untrusted** processes and invokes
+`scripts/supervisor.py` for every deterministic promotion step. No model may place, cancel or
+modify an order.
 
-1. Install `requirements.txt`, set `TRADING_SYSTEM_ROOT` to this checkout, and leave `state/config.json` in `demo` mode.
-2. After every `git pull`, run `python scripts/supervisor.py preflight` before restarting cron. Any change to `scripts/proposer_prompt.md`, `feature_version` or `state/config.json` changes the immutable strategy identity and **must** bump `state/config.json` `strategy_version` in the same commit; otherwise every Supervisor process fails at startup with `strategy version is immutable` and the cron chain stops (issue #19).
+Model choice is **entirely yours**. Nothing here depends on a specific vendor or model name:
+the workers only need to be able to read a prompt file, run a CLI, and write one JSON object.
+Pick whatever model you have — a cheap fast one for the proposer and executors, a stronger
+reasoning one for the verifier, and anything available for the advisory layers. The
+deterministic layer enforces the contract regardless of which model produced the JSON.
+
+## 0. One-time setup
+
+```bash
+git clone <this repo> trading_system
+cd trading_system
+export TRADING_SYSTEM_ROOT="$PWD"      # every cron script honours this
+
+# Python deps (PEP 668 hosts: use a venv, never the system interpreter)
+uv venv .venv && uv pip install -r requirements.txt
+```
+
+Credentials live in the Hermes environment, never in this repository:
+
+| variable | meaning |
+|---|---|
+| `OKX_DEMO_API_KEY` / `OKX_DEMO_SECRET_KEY` / `OKX_DEMO_PASSPHRASE` | simulated-trading keys |
+| `OKX_LIVE_API_KEY` / `OKX_LIVE_SECRET_KEY` / `OKX_LIVE_PASSPHRASE` | live keys |
+| `TRADING_MODE` | `demo` or `live` |
+| `TRADING_ENABLE_LIVE` | must be exactly `YES` for live mode |
+| `TRADING_ALERT_WEBHOOK_URL` | optional alert sink |
+| `TRADING_WATCHDOG_MAX_AGE_SECONDS` | heartbeat age limit, 30-3600 (default 180) |
+| `TRADING_WATCHDOG_FAILURE_THRESHOLD` | consecutive transport failures before halt, 1-10 (default 3) |
+| `TRADING_SETTLEMENT_GAP_SECONDS` | grace before an unsettled close is flagged (default 3600) |
+| `TRADING_GRID_ENABLE_LIVE` | must be exactly `YES` to allow a real grid order |
+
+`state/config.json` ships as `demo`. Live also needs `mode: live` in that file. Start on demo,
+verify fills/stops/partial fills/restarts/outages/drawdown, and only then go live.
+
+### Verify the checkout before adding credentials
+
+The credential-free surface is the smoke test for a new machine — all of it works on a bare
+clone, so run it first and only then wire keys:
+
+```bash
+TRADING_MODE=demo python3 scripts/supervisor.py preflight   # strategy identity
+TRADING_MODE=demo python3 scripts/supervisor.py schema      # JSON contracts
+TRADING_MODE=demo python3 scripts/supervisor.py status      # runtime state machine
+python -m unittest discover -s tests                        # 233 tests, no network
+```
+
+### OKX account prerequisites (not optional)
+
+`scan` calls the private account endpoint to derive the equity-based notional cap, so it needs
+credentials **and** an account configured the way the engine assumes. `doctor` is the
+diagnostic; it fails closed with a specific reason rather than guessing:
+
+- **Single-currency margin mode (`acctLv=2`) with `net_mode`** — the engine runs one net
+  position per symbol on a dedicated account. A different account level or a long/short
+  position mode raises `requires OKX single-currency margin (acctLv=2), net_mode` on the very
+  first `scan`, before any order is considered.
+- **A dedicated account**: the executor reconciles by assuming it owns every position and
+  order it can see. Any unrelated position or manual order makes the engine halt with
+  `unexpected positions in dedicated account` / `orphan exchange order or algo order`.
+- **Isolated margin per position** — the executor sets it and verifies it, halting on mismatch.
+- **Demo vs live keys are separate credential families.** A live key does nothing for a process
+  expecting `OKX_DEMO_*`; simulated-trading keys must be created in the OKX demo UI.
+
+Run `python scripts/supervisor.py doctor` once credentials are in place: it prints the mode,
+account, positions, open orders, algo orders and the eligible instrument list, which is exactly
+what `scan` is about to consume.
+
+## 1. Cron scripts
+
+The cron scheduler resolves `script` / `monitor` names against **`$HERMES_HOME/scripts/`**
+(commonly `/opt/data/scripts/`), *not* against the job's `workdir`. Copy every file from this
+repository's `cron/` directory into that scripts directory, and keep them in sync after every
+`git pull`:
+
+```bash
+cp cron/*.py cron/*.sh "$HERMES_HOME/scripts/"     # $HERMES_HOME defaults to /opt/data
+```
+
+These scripts are deliberately stdlib-only where they run under the scheduler's system Python.
+They all resolve the checkout through `TRADING_SYSTEM_ROOT`, so nothing is tied to one host
+layout. Two of them ship self-tests — run them after any edit:
+
+```bash
+python3 "$HERMES_HOME/scripts/lessons_monitor_selftest.py"
+python3 "$HERMES_HOME/scripts/grid_monitor_selftest.py"
+```
+
+## 2. Cron jobs to create
+
+Create these with your scheduler of choice (e.g. `cronjob_manage`). **Only the three model
+jobs need a model assignment** — set each to whatever you are running; the table's "model"
+column is a suggestion, not a requirement. Jobs marked `no_agent` are pure scripts: their
+stdout is the delivery, and empty stdout sends nothing.
+
+| # | job name | schedule | kind | script / monitor | model | deliver |
+|---|---|---|---|---|---|---|
+| 1 | trading-scan | `*/15 * * * *` | script only | `supervisor_scan.sh` | — | `local` |
+| 2 | trading-proposer | `*/15 * * * *` | agent | monitor `proposer_monitor.py` | cheap/fast | your chat |
+| 3 | trading-verifier | `*/5 * * * *` | agent | monitor `verifier_monitor.py` | strong/reasoning | your chat |
+| 4 | trading-executor | `*/5 * * * *` | agent | monitor `executor_monitor.py` | cheap/fast | your chat |
+| 5 | trading-watchdog | `*/2 * * * *` | script only | `watchdog.py` | — | `local` |
+| 6 | trading-emergency | `* * * * *` | script only | `emergency_detector.py` | — | `local` |
+| 7 | trading-canary | `*/5 * * * *` | script only | `canary_tick.sh` | — | `local` |
+| 8 | trading-analytics | `17 * * * *` | script only | `analytics.py` | — | `local` |
+| 9 | trading-ledger-check | `43 * * * *` | script only | `ledger_monitor.py` | — | your chat |
+| 10 | trading-grid-monitor | `*/5 * * * *` | script only | `grid_monitor.py` | — | your chat |
+| 11 | trading-lesson-writer | `*/30 * * * *` | agent | monitor `lessons_monitor.py` | any | your chat |
+
+Optional advisory layers — add them only once you actually want the behaviour (see §4):
+
+| # | job name | schedule | kind | script / monitor | model |
+|---|---|---|---|---|---|
+| 12 | trading-grid-strategist | `*/15 * * * *` | agent | gate on `grid_strategy.py wake` | any |
+| 13 | trading-strategy-maker | daily | agent | gate on `strategist.py wake` | strong/reasoning |
+
+`workdir` for the three agent jobs should be the checkout (so relative paths and the repo's
+`AGENTS.md`-style context resolve). Keep the detailed protocol in the repository's
+`scripts/*_prompt.md` files and let each cron prompt say "read that file and follow it",
+plus one line pinning the **output language** you want — a model that reads an English
+protocol file will happily write its final push in English otherwise.
+
+## 3. Steady-state operation
+
+1. Install `requirements.txt`, set `TRADING_SYSTEM_ROOT`, and leave `state/config.json` in
+   `demo` mode.
+2. After every `git pull`, run `python scripts/supervisor.py preflight` **before** restarting
+   cron. Any change to `scripts/proposer_prompt.md`, `feature_version` or `state/config.json`
+   changes the immutable strategy identity and **must** bump `state/config.json`
+   `strategy_version` in the same commit; otherwise every Supervisor process fails at startup
+   with `strategy version is immutable` and the cron chain stops (issue #19).
 3. Run the proposer on its schedule. It writes an immutable v2 proposal with a market snapshot.
-4. Run the verifier monitor every 15 seconds and review each pending proposal. The verifier writes an immutable pass or reject verdict. A review releases the runtime lock while it collects evidence and then re-acquires it, so a collision with a concurrent tick is possible there: that acquisition now retries briefly and, if it still cannot win the lock, rejects the proposal as `review_lock_busy` (with a warning alert). The monitor only surfaces `pending` proposals, so a record left in `preparing` (the pre-fix behaviour, issue #26) would never be retried, would expire unused at its TTL and would still count as a cooldown source. Treat `review_lock_busy` as an unavailable proposal and skip it.
-5. Invoke `supervisor.py proposal.json verdict.json --current-price PRICE`. It validates the schema, hash, TTL, symbol allow-list and risk gate, then atomically creates `state/active_execution.json`.
-6. The executor reconciles the claimed execution with OKX using client order IDs and reduce-only protection orders. Quantity must use OKX instrument metadata.
-7. Run `python scripts/watchdog.py --run` as a separate process. It checks `health.json`, SQLite integrity/state, orphan exchange state, and the real exchange-native stop for every active position. Missing protection is checked again under `runtime.lock` before one reduce-only close is submitted, so an in-flight supervisor stop attachment wins the race. The supervisor refreshes `health.json` independently of the lock and active execution receives a bounded 2x heartbeat-age allowance. Configure `TRADING_ALERT_WEBHOOK_URL` for alerts and `TRADING_WATCHDOG_FAILURE_THRESHOLD` from 1 to 10 for transient heartbeat/transport grace.
-8. Run `emergency_detector.py` as a compatibility cron if needed. It delegates to `supervisor tick`; protective closes are deterministic and do not require model dual-sign approval.
-9. Run `python scripts/analytics.py` on a separate schedule. Its learning candidates are read-only recommendations and require backtest plus operator approval before any policy change.
-10. For a registered canary version, run `python scripts/canary.py tick` after each snapshot scan and inspect `python scripts/canary.py status`. Canary positions are virtual, follow the replay/live partial and time-exit rules, and never call private OKX order APIs.
+4. Run the verifier monitor frequently and review each pending proposal. The verifier writes an
+   immutable pass or reject verdict. A review releases the runtime lock while it collects
+   evidence and then re-acquires it, so a collision with a concurrent tick is possible there:
+   that acquisition retries briefly and, if it still cannot win the lock, rejects the proposal
+   as `review_lock_busy` (with a warning alert). The monitor only surfaces `pending` proposals,
+   so a record left in `preparing` (the pre-fix behaviour, issue #26) would never be retried,
+   would expire unused at its TTL and would still count as a cooldown source. Treat
+   `review_lock_busy` as an unavailable proposal and skip it.
+5. Invoke `supervisor.py verdict verdict.json`; it validates the schema, hash, TTL, symbol
+   allow-list and risk gate, then `tick` atomically claims the single execution slot and starts
+   the deterministic executor.
+6. The executor reconciles the claimed execution with OKX using client order IDs and
+   reduce-only protection orders. Quantity must use OKX instrument metadata.
+7. Run `python scripts/watchdog.py --run` as a separate process. It checks `health.json`,
+   SQLite integrity/state, orphan exchange state, and the real exchange-native stop for every
+   active position. Missing protection is checked again under `runtime.lock` before one
+   reduce-only close is submitted, so an in-flight supervisor stop attachment wins the race.
+   The supervisor refreshes `health.json` independently of the lock and an active execution
+   receives a bounded 2x heartbeat-age allowance.
+8. Run `emergency_detector.py` as a compatibility cron if needed. It delegates to
+   `supervisor tick`; protective closes are deterministic and do not require model dual-sign
+   approval.
+9. Run `python scripts/analytics.py` on a separate schedule. Its learning candidates are
+   read-only recommendations and require backtest plus operator approval before any policy
+   change.
+10. For a registered canary version, run `python scripts/canary.py tick` after each snapshot
+    scan and inspect `python scripts/canary.py status`. Canary positions are virtual, follow the
+    replay/live partial and time-exit rules, and never call private OKX order APIs.
 
-11. Advisory grid strategist (never live by itself): run `python scripts/grid_strategy.py wake` from a monitor-gated cron. Only on `wake: true` wake the model with `scripts/grid_strategist_prompt.md`, then submit its JSON with `grid_strategy.py ingest`. The overlay applies only when `state/grid.json` has `strategist_enabled: true`, and a real order still needs `grid.py open --confirm`.
-12. Advisory strategy maker (never live by itself): run `python scripts/strategist.py wake` once a day. Only on `wake: true` wake the model with `scripts/strategist_prompt.md`, then `ingest` -> `review` -> `stage --version <v>` -> `replay` -> `strategy_registry.py score`; promotion stays operator-only.
-13. Keep `regime/latest` and the sealed snapshots fresh independently of the proposer: schedule `python scripts/supervisor.py scan` as a pure script (e.g. every 15 minutes, stdout to a file, no push). Gate the proposer's wake-up on the regime label — silent while `choppy` (the grid covers that regime and template B is disabled), waking on `trending`/`high_volatility` or when the regime record is stale or missing (conservative self-heal). This removes `no_signal` token burn and push noise without starving the verifier/canary/replay data chain. Grid stopping can likewise be automated: when the fresh regime label is in `state/grid.json` `close_regimes`, run `grid.py stop --confirm` as a protective action.
-14. Reconcile the book against the exchange: `python scripts/ledger.py` compares the account's own bills (trade PnL + fees + funding) with the settled `trade_result` rows and prints a report; run it hourly from a no-agent cron so any output is an incident. This check is not optional, because every local figure is derived — the executor groups fills, scales them and merges costs — and every downstream reader consults that same derived number, so a mistake is invisible until the equity curve quietly disagrees with reality. Two defects of exactly that kind were found only by this comparison: contract quantity was used as base units without `ctVal * ctMult` (issue #23, 100x in both directions depending on instrument) and funding was summed from the newest bills for a symbol instead of the position's own lifetime (issue #25). Note when touching settlement: the bills endpoint pages by `billId` and ignores millisecond timestamp filters, so windows are applied client-side by `ts`, and funding amounts live in the `pnl` field of type-8 bills. Repair history with `python scripts/settlement_repair.py` (dry run by default; `--apply` plus `TRADING_SETTLEMENT_REPAIR=YES` to write, original values kept under `correction`). Keep operational anchors such as the comparison start in the store, never in `state/config.json` — that file's digest is `policy_hash`, so an operational key there fails preflight as a strategy change. Two window rules keep the comparison honest (learned 2026-09-13, when an hourly false alarm ran for a day): the two sides are cut by different clocks (bills by `ts`, local trades by `closed_at`), so (a) the stored anchor wins over the rolling window — a rolling cut inside a booked trade drops its entry-fee/funding bills from one side only and reads as drift; and (b) the bills of executions still `active` are attributed to them by symbol and `entry_at` and subtracted from both sides, because an open position is billed but not booked until it settles. With the anchor winning, one bills page no longer covers the window: `bills_covering()` pages back by `billId` (`okx.bills(..., after=)`) and, because the live endpoint retains only about a week, continues into `okx.bills_archive()` (`/account/bills-archive`, same id space) — reading one source and treating its empty page as the end of history drops the window's oldest rows and they read as drift. A window that outruns the page budget reports `unknown`, never `ok`.
+11. Advisory grid strategist (never live by itself): run `python scripts/grid_strategy.py wake`
+    from a monitor-gated cron. Only on `wake: true` wake the model with
+    `scripts/grid_strategist_prompt.md`, then submit its JSON with `grid_strategy.py ingest`.
+    The overlay applies only when `state/grid.json` has `strategist_enabled: true`, and a real
+    order still needs `grid.py open --confirm`.
 
-15. Block re-entry after a protective stop: `stop_cooldown.py` classifies every closed execution and rejects a new proposal for a symbol whose most recent close was a stop-out, for `stop_out_cooldown_seconds` (default 14400). The classifier is evidence-based because the exit reason alone is not enough: the executor records `stop_loss` only when its own soft stop fires, while an exchange-native stop trigger leaves the position simply gone on the next tick, so the execution closes as `exchange_flat` with no strategy-issued close order. Both real stop-outs in this deployment took that second path, so a rule matching `stop_loss` alone would have blocked nothing. Strategy-issued closes (`tp1`, `tp2`, `time_reduce`, `time_close`, `circuit_breaker`, `daily_drawdown`, `unprotected`) are not stop-outs, and neither is `emergency`: the 3% adverse-move kill switch is a volatility circuit breaker, not a statement about the thesis, and it already has its own halt/heartbeat recovery path. A rejection carries `rejection: stop_out_cooldown` plus the evidence and the age, and it is a technical rejection, so it does not itself become a `symbol_direction_cooldown` source. Set the key to 0 to disable the rule.
+12. Advisory strategy maker (never live by itself): run `python scripts/strategist.py wake` once
+    a day. Only on `wake: true` wake the model with `scripts/strategist_prompt.md`, then
+    `ingest` -> `review` -> `stage --version <v>` -> `replay` -> `strategy_registry.py score`;
+    promotion stays operator-only.
 
-16. Lessons (advisory, never live): a closed trade should not be forgotten the moment it settles, but an agent must not decide what becomes operational memory either. Run `python scripts/lessons.py wake` from a monitor-gated cron — it is silent unless a new trade settled and the last review is older than its interval, so idle time costs zero tokens. On `wake: true`, wake the model with `scripts/lesson_writer_prompt.md` and submit each candidate with `lessons.py ingest`. Admission is deterministic and fail-closed: `audit_lesson()` refuses any lesson whose text argues for an extreme directional bias, for widening or removing a stop, for martingale averaging into a loser, or for overriding the deterministic controls — naming the matched fragment — and refuses any lesson whose `sample_size` is below 2, because one trade is an anecdote. Refusals are stored under `lesson_refusal`, deliberately apart from the lesson authority, so a refused lesson can never be injected and can never masquerade as a corrupt record. Every admitted lesson carries a half-life (`ttl_days`, clamped to 3..30) and stops being injected when it expires; the seeded baseline is exempt, and `lessons.py rollback` retires every non-baseline lesson without touching it. The store is versioned and compare-and-set: mutating calls echo the version they read, and a damaged record raises `MemoryCorruptError` instead of being silently replaced. Lessons reach the proposer only as the `lessons` block of `state/analytics/latest.json`, which the prompt already designates as context that is never permission to trade — so `proposer_prompt.md` is untouched and the strategy identity hash stays valid. Inspect with `lessons.py status` / `lessons.py list`.
+13. Keep `regime/latest` and the sealed snapshots fresh independently of the proposer:
+    schedule `python scripts/supervisor.py scan` as a pure script (e.g. every 15 minutes,
+    stdout to a file, no push). Gate the proposer's wake-up on the regime label — silent while
+    `choppy` (the grid covers that regime and template B is disabled), waking on
+    `trending`/`high_volatility` or when the regime record is stale or missing (conservative
+    self-heal). This removes `no_signal` token burn and push noise without starving the
+    verifier/canary/replay data chain. Grid stopping can likewise be automated: when the fresh
+    regime label is in `state/grid.json` `close_regimes`, run `grid.py stop --confirm` as a
+    protective action.
 
-For live deployment, set both `TRADING_MODE=live` and `TRADING_ENABLE_LIVE=YES` in the Hermes process environment; the tracked configuration remains `demo`. Keep API keys outside the repository.
+14. Reconcile the book against the exchange: `python scripts/ledger.py` compares the account's
+    own bills (trade PnL + fees + funding) with the settled `trade_result` rows and prints a
+    report; run it hourly from a no-agent cron so any output is an incident. This check is not
+    optional, because every local figure is derived — the executor groups fills, scales them
+    and merges costs — and every downstream reader consults that same derived number, so a
+    mistake is invisible until the equity curve quietly disagrees with reality. Two defects of
+    exactly that kind were found only by this comparison: contract quantity was used as base
+    units without `ctVal * ctMult` (issue #23, 100x in both directions depending on instrument)
+    and funding was summed from the newest bills for a symbol instead of the position's own
+    lifetime (issue #25). Note when touching settlement: the bills endpoint pages by `billId`
+    and ignores millisecond timestamp filters, so windows are applied client-side by `ts`, and
+    funding amounts live in the `pnl` field of type-8 bills. Repair history with
+    `python scripts/settlement_repair.py` (dry run by default; `--apply` plus
+    `TRADING_SETTLEMENT_REPAIR=YES` to write, original values kept under `correction`). Keep
+    operational anchors such as the comparison start in the store, never in `state/config.json`
+    — that file's digest is `policy_hash`, so an operational key there fails preflight as a
+    strategy change. Two window rules keep the comparison honest (learned 2026-09-13, when an
+    hourly false alarm ran for a day): the two sides are cut by different clocks (bills by
+    `ts`, local trades by `closed_at`), so (a) the stored anchor wins over the rolling window —
+    a rolling cut inside a booked trade drops its entry-fee/funding bills from one side only
+    and reads as drift; and (b) the bills of executions still `active` are attributed to them
+    by symbol and `entry_at` and subtracted from both sides, because an open position is billed
+    but not booked until it settles. With the anchor winning, one bills page no longer covers
+    the window: `bills_covering()` pages back by `billId` (`okx.bills(..., after=)`) and,
+    because the live endpoint retains only about a week, continues into
+    `okx.bills_archive()` (`/account/bills-archive`, same id space) — reading one source and
+    treating its empty page as the end of history drops the window's oldest rows and they read
+    as drift. A window that outruns the page budget reports `unknown`, never `ok`.
+
+15. Block re-entry after a protective stop: `stop_cooldown.py` classifies every closed execution
+    and rejects a new proposal for a symbol whose most recent close was a stop-out, for
+    `stop_out_cooldown_seconds` (default 14400). The classifier is evidence-based because the
+    exit reason alone is not enough: the executor records `stop_loss` only when its own soft
+    stop fires, while an exchange-native stop trigger leaves the position simply gone on the
+    next tick, so the execution closes as `exchange_flat` with no strategy-issued close order.
+    Both real stop-outs in the reference deployment took that second path, so a rule matching
+    `stop_loss` alone would have blocked nothing. Strategy-issued closes (`tp1`, `tp2`,
+    `time_reduce`, `time_close`, `circuit_breaker`, `daily_drawdown`, `unprotected`) are not
+    stop-outs, and neither is `emergency`: the 3% adverse-move kill switch is a volatility
+    circuit breaker, not a statement about the thesis, and it already has its own
+    halt/heartbeat recovery path. A rejection carries `rejection: stop_out_cooldown` plus the
+    evidence and the age, and it is a technical rejection, so it does not itself become a
+    `symbol_direction_cooldown` source. Set the key to 0 to disable the rule.
+
+16. Lessons (advisory, never live): a closed trade should not be forgotten the moment it
+    settles, but an agent must not decide what becomes operational memory either. Run
+    `python scripts/lessons.py wake` from a monitor-gated cron — it is silent unless a new trade
+    settled and the last review is older than its interval, so idle time costs zero tokens. On
+    `wake: true`, wake the model with `scripts/lesson_writer_prompt.md` and submit each
+    candidate with `lessons.py ingest`. Admission is deterministic and fail-closed:
+    `audit_lesson()` refuses any lesson whose text argues for an extreme directional bias, for
+    widening or removing a stop, for martingale averaging into a loser, or for overriding the
+    deterministic controls — naming the matched fragment — and refuses any lesson whose
+    `sample_size` is below 2, because one trade is an anecdote. Evidence is a list of
+    `execution_id` values from `context.evidence_catalog`, expanded by the store into verified
+    facts, so a lesson cannot misattribute a trade; an id that is not in the book is refused as
+    `unverifiable_evidence`, and a trade count in the rule text that the book does not support
+    is refused as `unverifiable_count`. Refusals are stored under `lesson_refusal`, deliberately
+    apart from the lesson authority, so a refused lesson can never be injected and can never
+    masquerade as a corrupt record. Every admitted lesson carries a half-life (`ttl_days`,
+    clamped to 3..30) and stops being injected when it expires; the seeded baseline is exempt,
+    and `lessons.py rollback` retires every non-baseline lesson without touching it. The store
+    is versioned and compare-and-set: mutating calls echo the version they read, and a damaged
+    record raises `MemoryCorruptError` instead of being silently replaced. Lessons reach the
+    proposer only as the `lessons` block of `state/analytics/latest.json`, which the prompt
+    already designates as context that is never permission to trade — so `proposer_prompt.md`
+    is untouched and the strategy identity hash stays valid. Inspect with `lessons.py status` /
+    `lessons.py list` (the listing reports the *effective* status, so a retired lesson is never
+    shown as active).
+
+## 4. Advisory layers: gate them on evidence, not on time
+
+`grid_strategy.py` and `strategist.py` (and the lesson writer) each expose a `wake` command
+that answers a deterministic question first. Wire them as monitor-gated jobs so the model is
+only woken when there is something real to decide. Two rules that matter:
+
+- The monitor must print a **constant** string when idle. If it echoes a human-readable reason
+  that changes over time (e.g. "reviewed 47 minutes ago"), the output hash changes every tick
+  and the agent is woken every tick to do nothing.
+- The monitor must not consume the state it gates. `lessons.py` therefore exposes a read-only
+  `peek` for the monitor and a state-recording `wake` for the agent; a monitor that called
+  `wake` would eat the very wake the agent needs.
+
+## 5. Live deployment
+
+Set both `TRADING_MODE=live` and `TRADING_ENABLE_LIVE=YES` in the Hermes process environment.
+Keep the tracked configuration in `demo` and maintain the live override as a deployment-local
+change. Keep API keys outside the repository.
+
+## 6. Strategy identity
+
+Any change to `scripts/proposer_prompt.md`, `feature_version` or `state/config.json` changes the
+registered identity hash. Bump `strategy_version` in the same commit, then:
+
+```bash
+python scripts/supervisor.py preflight
+```
+
+It prints the registered and current hashes and, on drift, the exact changed fields plus the
+remedy, and exits non-zero. A drifted `Supervisor` startup also emits a `strategy_identity_drift`
+critical alert before raising, so the failure is never silent. The advisory prompts
+(`strategist_prompt.md`, `grid_strategist_prompt.md`, `lesson_writer_prompt.md`) are
+deliberately **not** part of the identity, so editing them needs no bump.
+
+## 7. Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Tests are deployment-independent: they read `tests/fixtures/config.json` and clear `TRADING_*`
+overrides, so a checkout with an uncommitted `mode: live` cannot produce false failures
+(issue #20). Run them before every deployment.
