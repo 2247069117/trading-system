@@ -35,8 +35,8 @@ def _candidate(snapshot, direction, condition, strategy_id, strategy_version,
 
 
 def _simulation_config(config=None):
-    return {"taker_fee_pct": .0006, "funding_reserve_pct": .002,
-            "slippage_pct": .002, "reduce_at_hours": 24,
+    return {"taker_fee_pct": .0005, "expected_slippage_pct": .0005,
+            "expected_funding_pct": .0003, "reduce_at_hours": 24,
             "close_at_hours": 48, "emergency_move_pct": .03,
             # Profit ratchet thresholds: the arithmetic lives in ratchet.py so the
             # rig has exactly one implementation of it.

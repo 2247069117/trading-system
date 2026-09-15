@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
 import ratchet
 from replay import _simulate
 
-BASE = {"taker_fee_pct": .0006, "funding_reserve_pct": .002, "slippage_pct": .002,
+BASE = {"taker_fee_pct": .0005, "expected_slippage_pct": .0005, "expected_funding_pct": .0003, "slippage_pct": .002,
         "reduce_at_hours": 24, "close_at_hours": 48, "emergency_move_pct": .03}
 RATCHET = {**BASE, "profit_ratchet": True}
 
@@ -85,7 +85,9 @@ class ProfitRatchetReplayTests(unittest.TestCase):
         # Derived from the shipped default rather than hard-coded, so this cannot keep
         # passing while the default drifts below the cost line it must clear.
         self.assertAlmostEqual(r["exit_price"], 100.0 * (1 + ratchet.DEFAULTS["buffer_pct"]))
-        self.assertGreaterEqual(ratchet.DEFAULTS["buffer_pct"], 2 * (BASE["taker_fee_pct"] + BASE["slippage_pct"]))
+        self.assertGreaterEqual(
+            ratchet.DEFAULTS["buffer_pct"],
+            2 * BASE["taker_fee_pct"] + BASE["expected_slippage_pct"] + BASE["expected_funding_pct"])
 
     def test_a_trade_that_never_reaches_the_trigger_is_untouched(self):
         future = [bar(0, 100, 104, 99, 104), bar(1, 104, 104, 89, 89)]

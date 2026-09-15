@@ -32,11 +32,12 @@ DEFAULTS = {
     "lock_r": 1.5,          # peak needed before profit is locked in
     "lock_profit_r": 0.6,   # stage 2 parks the stop this far past entry, in R
     # Stage 1 = entry + this. It must clear the modelled ROUND TRIP or the "breakeven"
-    # stage is not breakeven at all: measured against this repo's cost model
-    # (taker_fee_pct*2 + slippage_pct*2 = 0.0052), a 0.002 buffer booked a guaranteed
-    # -0.32% of notional on every single stage-1 exit, and 0 of 151 were net wins.
-    # `validate_config` now refuses a buffer below that round trip.
-    "buffer_pct": 0.0052,
+    # stage is not breakeven at all: measured against this repo's cost model, a 0.002
+    # buffer booked a guaranteed loss on every stage-1 exit and 0 of 151 were net wins.
+    # `validate_config` refuses a buffer below the round trip, which is
+    # `estimated_cost_fraction` (0.0018 from settled records) - NOT `2*slippage_pct`,
+    # which is the IOC guard band and not a cost.
+    "buffer_pct": 0.0018,
 }
 
 ALIASES = {

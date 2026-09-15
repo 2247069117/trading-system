@@ -47,7 +47,7 @@ class RegimeGateTests(unittest.TestCase):
         self.config = {
             "version": 2, "mode": "demo", "symbols": ["BTC-USDT-SWAP"],
             "max_leverage": 3, "max_risk_pct": .005, "max_entry_deviation_pct": .005,
-            "taker_fee_pct": .0006, "funding_reserve_pct": .002, "slippage_pct": .002,
+            "taker_fee_pct": .0005, "expected_slippage_pct": .0005, "expected_funding_pct": .0003, "slippage_pct": .002,
             "max_notional_pct": .6, "max_margin_pct": .3, "max_spread_pct": .001,
             "allow_weak_signals": False,
             "proposal_ttl_seconds": 900, "snapshot_ttl_seconds": 300,

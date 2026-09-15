@@ -34,8 +34,8 @@ class SettlementContractValueTests(unittest.TestCase):
         os.environ["TRADING_MODE"] = "demo"
         self.config = {"version": 2, "mode": "demo", "symbols": sorted(CONTRACT_VALUES),
                        "max_leverage": 3, "max_risk_pct": .005,
-                       "max_entry_deviation_pct": .005, "taker_fee_pct": .0006,
-                       "funding_reserve_pct": .002, "allow_weak_signals": False,
+                       "max_entry_deviation_pct": .005, "taker_fee_pct": .0005,
+                       "expected_funding_pct": .0003, "allow_weak_signals": False,
                        "proposal_ttl_seconds": 900, "snapshot_ttl_seconds": 300}
 
     def tearDown(self):

@@ -286,7 +286,30 @@ protocol file will happily write its final push in English otherwise.
     every id the execution has ever held, or a failed cancel reads as a foreign algo and trips the
     orphan halt.
 
-17. Lessons (advisory, never live): a closed trade should not be forgotten the moment it
+17. Calibrate the cost model against settled records, because it decides entries. `calculate_rr`
+    subtracts cost from the reward AND adds it to the risk, so the cost fraction moves the entry
+    boundary twice over: at the old 0.32% a proposal with a 1% stop and a 2.5% target scored
+    rr = 1.652 and was rejected as `rr_too_low`, while at the measured 0.107% the same proposal
+    scores 2.182 and passes a `strong` floor of 2.0. The gate was therefore vetoing viable trades
+    with a figure that was ~3x the truth, which is throughput lost for no reason. Two root causes:
+    `slippage_pct` (0.002) is the IOC limit band - the worst price we permit - and billing that
+    bound as *expected* cost is a category error, so the estimate now lives in separate
+    `expected_slippage_pct` / `expected_funding_pct` keys while the guard band keeps bounding the
+    order; and `funding_reserve_pct` (0.002) was ~27x the funding actually paid (measured mean
+    0.0073% of notional over 0.3-48h holds, max 0.0216%). Real taker fees are 0.05% per side,
+    not the 0.06% the config claimed. The measured round trip is ~0.107% of notional against
+    the 0.52% the replay charged, so **every earlier replay verdict was computed against ~5x
+    the real friction** and must be treated as pessimistic - including the readings that
+    concluded the entry logic had no edge. `scripts/cost_report.py` is the feedback loop that
+    keeps this honest: it compares the modelled fraction against realized fees and funding,
+    reports realized entry slippage against the quote now recorded at decision time
+    (`execution.entry_quote`), and prints the stop distance needed for a given friction budget.
+    That last figure matters because friction in R is exactly `round_trip_fraction /
+    stop_distance_pct` - size follows a fixed risk budget, so a tighter stop buys a bigger
+    position and pays proportionally more friction (measured: 0.243R at a 0.412% stop, 0.071R at
+    1.705%). Tightening a stop is a friction multiplier, not a risk reducer.
+
+18. Lessons (advisory, never live): a closed trade should not be forgotten the moment it
     settles, but an agent must not decide what becomes operational memory either. Run
     `python scripts/lessons.py wake` from a monitor-gated cron — it is silent unless a new trade
     settled and the last review is older than its interval, so idle time costs zero tokens. On

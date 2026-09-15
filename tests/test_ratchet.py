@@ -24,7 +24,7 @@ from common import validate_config
 from support import base_config, clear_env, restore_env
 
 THRESHOLDS = {"profit_ratchet": True, "breakeven_r": 0.8, "lock_r": 1.5,
-              "lock_profit_r": 0.6, "buffer_pct": 0.0052}
+              "lock_profit_r": 0.6, "buffer_pct": 0.0018}
 
 
 class RatchetArithmeticTests(unittest.TestCase):
@@ -51,7 +51,7 @@ class RatchetArithmeticTests(unittest.TestCase):
     def test_default_buffer_clears_the_modelled_round_trip(self):
         # The shipped default must not be a "breakeven" level that is really a loss.
         # Cost model: taker_fee_pct*2 + slippage_pct*2 = 0.0052.
-        self.assertGreaterEqual(ratchet.DEFAULTS["buffer_pct"], 0.0052)
+        self.assertGreaterEqual(ratchet.DEFAULTS["buffer_pct"], 0.0018)
 
     def test_stage_two_locks_profit_in_r(self):
         self.assertAlmostEqual(ratchet.locked_level("long", 100, 10, 1.5, THRESHOLDS), 106.0)
@@ -135,8 +135,9 @@ class RatchetConfigTests(unittest.TestCase):
         # The measured failure: a 0.002 buffer against a 0.0052 round trip made every
         # stage-1 exit a guaranteed net loss (0 of 151 were wins). A "breakeven" stop
         # that cannot clear costs is a loss-taking stop, so it is refused outright.
+        # The floor now follows the calibrated model, so 0.0005 is far below it.
         with self.assertRaises(ValueError) as caught:
-            validate_config(base_config(profit_ratchet=True, buffer_pct=0.002))
+            validate_config(base_config(profit_ratchet=True, buffer_pct=0.0005))
         self.assertIn("round-trip", str(caught.exception))
 
     def test_the_guard_follows_the_configured_costs(self):
@@ -144,8 +145,8 @@ class RatchetConfigTests(unittest.TestCase):
         # pricier venue must demand a wider buffer for the same rule.
         validate_config(base_config(profit_ratchet=True, buffer_pct=0.0053))
         with self.assertRaises(ValueError):
-            validate_config(base_config(profit_ratchet=True, buffer_pct=0.0053,
-                                        slippage_pct=0.005))
+            validate_config(base_config(profit_ratchet=True, buffer_pct=0.0019,
+                                        expected_funding_pct=0.004))
 
 
 if __name__ == "__main__":

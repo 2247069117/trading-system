@@ -8,7 +8,7 @@ from alert import emit
 from common import digest, timestamp, utcnow
 from market import quote
 from okx import ExchangeError
-from risk_gate import dec, floor_lot, size_order, evaluate
+from risk_gate import dec, estimated_cost_fraction, floor_lot, size_order, evaluate
 from strategy_registry import strategy_identity, strategy_key
 
 
@@ -118,6 +118,15 @@ class Engine:
              "strategy_hash": strategy_hash,
              "account_equity": float(account["equity"]),
              "created_at": time.time(), "entry_id": uuid.uuid4().hex,
+             # The book as it stood when the entry was decided. `plan.limit_price` is
+             # the worst price we permit; this is the price we were deciding against,
+             # so realized slippage (fill minus mid) becomes measurable instead of
+             # assumed. `estimated_cost_fraction` has to charge SOME slippage figure
+             # and it decides borderline R:R verdicts, so the assumption needs a
+             # feedback path or it can never stop being a guess.
+             "entry_quote": {"bid": ticker.get("bidPx"), "ask": ticker.get("askPx"),
+                             "last": ticker.get("last"), "at": ticker.get("ts")},
+             "entry_cost_fraction": float(estimated_cost_fraction(self.config)),
              "stop_id": uuid.uuid4().hex, "orders": [], "tp1_done": False, "time_reduced": False}
         # Persist intent BEFORE the network request; a crash never permits a second entry.
         self.save(e)

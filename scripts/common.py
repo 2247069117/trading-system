@@ -191,7 +191,7 @@ def validate_config(config):
     if config["version"] != 2 or config["mode"] not in ("demo", "live"):
         raise ValueError("version 2 config and explicit demo/live mode required")
     for key in ("max_risk_pct", "max_margin_pct", "max_notional_pct", "daily_drawdown_pct",
-                "max_spread_pct", "slippage_pct", "taker_fee_pct", "funding_reserve_pct"):
+                "max_spread_pct", "slippage_pct", "taker_fee_pct"):
         value = config[key]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 < value <= 1:
             raise ValueError("invalid config: " + key)
@@ -203,6 +203,24 @@ def validate_config(config):
         raise ValueError("invalid TTL or poll interval")
     if "profit_ratchet" in config and not isinstance(config["profit_ratchet"], bool):
         raise ValueError("config.profit_ratchet must be a boolean")
+    # The expected-cost components. They are separate from `slippage_pct` on purpose:
+    # that key is the IOC limit band (the worst price we permit), which is a guard, not
+    # a cost. Billing the full band as expected cost vetoed live proposals with
+    # `rr_too_low` because `calculate_rr` counts cost twice.
+    #
+    # Zero is permitted here, unlike the strictly-positive keys above: a measured zero
+    # cost is a finding worth encoding, not a missing value.
+    for key in ("expected_slippage_pct", "expected_funding_pct"):
+        if key not in config:
+            raise ValueError("invalid config: missing " + key)
+        value = config[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                or not math.isfinite(value) or not 0 <= value <= 0.01:
+            raise ValueError("invalid config: " + key)
+    # A calibrated cost model must not silently exceed the guard bound it replaces.
+    if config.get("expected_slippage_pct", 0) > config["slippage_pct"]:
+        raise ValueError("config.expected_slippage_pct may not exceed slippage_pct "
+                         "(expected slippage cannot be worse than the band we permit)")
     # Validate the ratchet thresholds only when the ladder is on: a deployment that
     # never enables it must not be forced to carry these keys.
     if config.get("profit_ratchet"):
@@ -219,12 +237,15 @@ def validate_config(config):
         # guaranteed net LOSS on every exit that reaches it - "breakeven" that is not
         # breakeven. Measured: a 0.002 buffer against a 0.0052 round trip turned all 151
         # stage-1 exits into losses averaging -0.42R, and 0 of them were net wins.
-        round_trip = 2 * (config["taker_fee_pct"] + config["slippage_pct"])
+        # Same arithmetic as risk_gate.estimated_cost_fraction, spelled out here
+        # because risk_gate imports this module and the reverse would be a cycle.
+        # tests/test_cost_model.py asserts the two figures agree.
+        round_trip = (2 * config["taker_fee_pct"] + config["expected_slippage_pct"]
+                      + config["expected_funding_pct"])
         if value["buffer_pct"] < round_trip:
             raise ValueError("invalid config: ratchet buffer_pct %.4f is below the modelled "
-                             "round-trip cost %.4f (2 x taker_fee_pct + 2 x slippage_pct), which "
-                             "would make every stage-1 exit a net loss"
-                             % (value["buffer_pct"], round_trip))
+                             "round-trip cost %.4f, which would make every stage-1 exit a net "
+                             "loss" % (value["buffer_pct"], round_trip))
     if config["mode"] == "live" and os.environ.get("TRADING_ENABLE_LIVE") != "YES":
         raise ValueError("live mode also requires TRADING_ENABLE_LIVE=YES")
     return config

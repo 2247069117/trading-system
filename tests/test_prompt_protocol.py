@@ -22,7 +22,8 @@ class PromptProtocolTests(unittest.TestCase):
         prompt = (self.scripts / "proposer_prompt.md").read_text(encoding="utf-8")
         self.assertIn("risk = s*(entry-stop_loss)", prompt)
         self.assertIn("reward = s*(tp1-entry)", prompt)
-        self.assertIn("cost = entry*(2*taker_fee_pct+funding_reserve_pct)", prompt)
+        self.assertIn("cost = entry*(2*taker_fee_pct+expected_slippage_pct"
+                      "+expected_funding_pct)", prompt)
         self.assertIn("rr = (reward-cost)/(risk+cost)", prompt)
         self.assertIn("strong >= 2.0", prompt)
         self.assertIn("medium >= 2.5", prompt)

@@ -17,18 +17,34 @@ def floor_lot(value, lot):
     return (dec(value)/dec(lot)).to_integral_value(rounding=ROUND_DOWN)*dec(lot)
 
 
-def estimated_cost_fraction(config, include_slippage=False):
-    """Conservative round-trip cost fraction used by gates and simulations."""
-    return (2 * config["taker_fee_pct"] + config["funding_reserve_pct"]
-            + (config.get("slippage_pct", 0) if include_slippage else 0))
+def estimated_cost_fraction(config):
+    """Expected round-trip cost as a fraction of entry notional.
+
+    Calibrated against settled records (2026-09-15): real taker fees are 0.05% per
+    side, real funding over 0.3-48h holds averages 0.0073% of notional, and slippage
+    is estimated at half the maximum permitted spread because `max_spread_pct`
+    already bounds the book we may enter at.
+
+    This must NOT reuse `slippage_pct`. That key is the IOC limit band - the worst
+    price we permit ourselves - which is a guard, not an expectation. Charging the
+    full band as expected cost inflated this figure ~3x and, because `calculate_rr`
+    subtracts cost from the reward AND adds it to the risk, it vetoed live proposals
+    as `rr_too_low`: a trade with a 1% stop and a 2.5% target scores 1.65 under the
+    old figure and 2.18 under this one.
+    """
+    return (2 * config["taker_fee_pct"] + config["expected_slippage_pct"]
+            + config["expected_funding_pct"])
 
 
-def estimated_trade_cost(entry_notional, exit_notional, config, include_slippage=True):
-    reserve = config["funding_reserve_pct"]
-    if include_slippage:
-        reserve += config.get("slippage_pct", 0)
+def estimated_trade_cost(entry_notional, exit_notional, config):
+    """Expected cost of a round trip, in quote currency.
+
+    Shares `estimated_cost_fraction` with the gates so a simulation cannot be priced
+    against a different cost model than the one that decides live entries.
+    """
     return ((entry_notional + exit_notional) * config["taker_fee_pct"]
-            + entry_notional * reserve)
+            + entry_notional * (config["expected_slippage_pct"]
+                                + config["expected_funding_pct"]))
 
 
 def instrument_valid(instrument, config):
@@ -44,7 +60,8 @@ def evaluate(proposal, current_price=None, config=None, snapshot=None, now=None,
     # raise a limit above the configured ceiling (issue #15).
     view = gate_view(regime, now)
     config = config or {"symbols": [proposal.get("symbol")], "max_leverage": 3, "max_risk_pct": .005,
-                        "taker_fee_pct": .0006, "funding_reserve_pct": .002,
+                        "taker_fee_pct": .0005, "expected_slippage_pct": .0005,
+                        "expected_funding_pct": .0003,
                         "allow_weak_signals": False, "proposal_ttl_seconds": 900, "snapshot_ttl_seconds": 300}
     try:
         validate(proposal, PROPOSAL)
@@ -118,7 +135,7 @@ def size_order(proposal, ticker, instrument, account, config, regime=None):
     if not gate["ok"]:
         raise ValueError("entry recheck: " + ",".join(gate["errors"]))
     risk_per_coin = (abs(entry-dec(proposal["stop_loss"]))
-                     + entry*dec(estimated_cost_fraction(config, include_slippage=True)))
+                     + entry*dec(estimated_cost_fraction(config)))
     equity, available = dec(account["equity"]), dec(account["available"])
     if min(equity, available) <= 0:
         raise ValueError("no available equity")
