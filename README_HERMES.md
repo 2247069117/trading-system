@@ -244,7 +244,24 @@ protocol file will happily write its final push in English otherwise.
     evidence and the age, and it is a technical rejection, so it does not itself become a
     `symbol_direction_cooldown` source. Set the key to 0 to disable the rule.
 
-16. Lessons (advisory, never live): a closed trade should not be forgotten the moment it
+16. Profit ratchet: shipped dark, and the measurement is why. The five settled trades gave back
+    an excursion of >=0.8R in four cases and never reached half of TP1, so a ladder that locks
+    breakeven at 0.8R and 0.6R of profit at 1.5R was implemented deterministically in
+    `ratchet.py`, wired into `executor.py` behind `profit_ratchet` (absent = off), and replayed
+    against the sealed snapshots. Old and new implementations were driven over the current
+    snapshots and agreed to +0.0000R, so the refactor is faithful; the result is nonetheless
+    **not** shippable: on 3281 snapshots the ladder makes mean R *worse* (-0.422 vs -0.407) and
+    cuts the profit factor from 0.246 to 0.157. The earlier, more favorable reading (-0.470 vs
+    -0.538) came from 32 fewer snapshots - adding roughly 1% more data flipped the sign, and the
+    alternative 1.2/2.0 thresholds flipped it too. A rule whose measured benefit changes sign on
+    1% more data is not evidence of an edge, and the population itself has none (mean R -0.407,
+    PF 0.246), so nothing can be extrapolated from it. The code stays off by default rather than
+    being deleted, because the transferable lesson is the plumbing, not the ladder: the executor
+    had **no** stop-management primitive at all, and raising one is a cancel plus a replace
+    (okx.py has no amend), which is a naked-window hazard that had to be solved whether or not
+    the ladder is ever enabled.
+
+17. Lessons (advisory, never live): a closed trade should not be forgotten the moment it
     settles, but an agent must not decide what becomes operational memory either. Run
     `python scripts/lessons.py wake` from a monitor-gated cron — it is silent unless a new trade
     settled and the last review is older than its interval, so idle time costs zero tokens. On

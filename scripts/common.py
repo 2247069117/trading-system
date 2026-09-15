@@ -10,6 +10,8 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
+import ratchet
+
 ROOT = Path(os.environ.get("TRADING_SYSTEM_ROOT", Path(__file__).resolve().parents[1])).resolve()
 
 
@@ -199,6 +201,20 @@ def validate_config(config):
         raise ValueError("margin ceiling 30%; daily drawdown ceiling 3%")
     if not 30 <= config["proposal_ttl_seconds"] <= 900 or not 1 <= config["poll_seconds"] <= 30:
         raise ValueError("invalid TTL or poll interval")
+    if "profit_ratchet" in config and not isinstance(config["profit_ratchet"], bool):
+        raise ValueError("config.profit_ratchet must be a boolean")
+    # Validate the ratchet thresholds only when the ladder is on: a deployment that
+    # never enables it must not be forced to carry these keys.
+    if config.get("profit_ratchet"):
+        value = ratchet.rules(config)
+        if not 0 < value["breakeven_r"] <= value["lock_r"]:
+            raise ValueError("invalid config: ratchet breakeven_r must be >0 and <= lock_r")
+        if value["lock_profit_r"] <= 0:
+            raise ValueError("invalid config: ratchet lock_profit_r must be > 0")
+        # A stage-1 level at or below the entry price is not a breakeven stop, and a
+        # buffer this large would park the stop above the market on a tight plan.
+        if not 0 <= value["buffer_pct"] <= 0.01:
+            raise ValueError("invalid config: ratchet buffer_pct must be within 0..0.01")
     if config["mode"] == "live" and os.environ.get("TRADING_ENABLE_LIVE") != "YES":
         raise ValueError("live mode also requires TRADING_ENABLE_LIVE=YES")
     return config

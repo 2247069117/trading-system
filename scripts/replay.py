@@ -6,6 +6,7 @@ import argparse
 import math
 from collections import defaultdict
 
+import ratchet
 from common import ROOT, Store, canonical, digest, load_config, save_json, timestamp, utcnow
 from market import signal
 from risk_gate import estimated_trade_cost
@@ -37,46 +38,36 @@ def _simulation_config(config=None):
     return {"taker_fee_pct": .0006, "funding_reserve_pct": .002,
             "slippage_pct": .002, "reduce_at_hours": 24,
             "close_at_hours": 48, "emergency_move_pct": .03,
-            # Profit ratchet (r20's three-stage ladder), OFF by default so every
-            # existing challenger/evidence path is byte-identical until a
-            # configuration explicitly enables it.
+            # Profit ratchet thresholds: the arithmetic itself lives in ratchet.py
+            # so this measurement and the live executor cannot drift apart.
+            # `profit_ratchet` OFF by default keeps every existing challenger and
+            # evidence path byte-identical until a configuration enables it.
             "profit_ratchet": False,
-            "ratchet_breakeven_r": 0.8,   # stage 1 trigger, in multiples of R
-            "ratchet_lock_r": 1.5,        # stage 2 trigger
-            "ratchet_lock_profit_r": 0.6, # stage 2 parks the stop here
-            "ratchet_buffer_pct": 0.002,  # stage 1 = entry + 0.20% (cost side)
             **(config or {})}
 
 
 def _ratchet_stop(candidate, state, config):
-    """Where the stop would sit after applying the ratchet to a favorable peak.
+    """Where the stop would sit after applying the shared ladder to a stored peak.
 
-    Only ever tightens toward profit, never widens: a long's stop only moves up.
-    The result takes effect from the NEXT observation, never inside the bar that
-    triggered it — a 1h bar exposes only high/low/close, so any claim that the
-    trade was protected within the same bar it peaked would be inventing the
-    intra-bar path. This keeps every measured ratchet benefit to bars where the
-    protection was already in place when price came back.
+    The arithmetic is delegated to `ratchet.py` (the same module the executor
+    uses), and this function only adds the once-per-tick monotonicity bookkeeping.
+    The caller must have folded only PRIOR observations into `state["peak"]`; see
+    the module docstring for why that is what keeps the measurement honest.
     """
-    sign = 1 if candidate["direction"] == "long" else -1
+    direction = candidate["direction"]
     entry, base = float(candidate["entry"]), float(candidate["stop"])
     risk = abs(entry - base)
     if risk <= 0:
         return state["stop"], state["ratchet_stage"]
     peak = float(state.get("peak") or 0.0)
-    peak_r = sign * (peak - entry) / risk if peak else 0.0
-    stop, stage = state["stop"], state["ratchet_stage"]
-    if peak_r >= config["ratchet_lock_r"] and stage < 2:
-        stop, stage = entry + sign * risk * config["ratchet_lock_profit_r"], 2
-    elif peak_r >= config["ratchet_breakeven_r"] and stage < 1:
-        offset = max(0.0, entry * config["ratchet_buffer_pct"])
-        stop, stage = entry + sign * offset, 1
-    # Monotone: never move the stop away from price, whatever the arithmetic said.
-    if sign > 0:
-        stop = max(stop, state["stop"])
-    else:
-        stop = min(stop, state["stop"])
-    return stop, max(stage, state["ratchet_stage"])
+    peak_r = (1 if direction == "long" else -1) * (peak - entry) / risk if peak else 0.0
+    locked = ratchet.locked_level(direction, entry, risk, peak_r, config)
+    stop = ratchet.effective_stop(direction, state["stop"], locked)
+    # `effective_stop` already refuses to loosen; the max/min below is the belt to
+    # that suspenders so no arithmetic surprise can ever widen the live risk.
+    stop = max(stop, state["stop"]) if direction == "long" else min(stop, state["stop"])
+    stage = max(ratchet.stage_for(peak_r, config), state["ratchet_stage"])
+    return stop, stage
 
 
 def _new_simulation(candidate):
@@ -129,7 +120,10 @@ def _advance_simulation(candidate, state, point, config=None):
     sign = 1 if candidate["direction"] == "long" else -1
     entry = float(candidate["entry"])
     tp1, tp2 = float(candidate["tp1"]), float(candidate["tp2"])
-    ratchet = bool(config["profit_ratchet"])
+    # Named `ladder_on` rather than `ratchet`: a local called `ratchet` would shadow
+    # the imported module inside this function, so any later `ratchet.` call here
+    # would fail with a bewildering "bool has no attribute" error.
+    ladder_on = bool(config["profit_ratchet"])
     for observation in _observations(point, state):
         if state["closed"]:
             break
@@ -139,19 +133,19 @@ def _advance_simulation(candidate, state, point, config=None):
         emergency = any(sign * (price - sample[1]) / sample[1]
                         <= -config["emergency_move_pct"] for sample in samples)
         state["samples"] = samples + [[observation["at"], price]]
-        if ratchet:
+        if ladder_on:
             # Raise from PRIOR bars' peak only, then fold this bar's extreme in for
             # the next one. This bar's own high never protects this bar's pullback.
             state["stop"], state["ratchet_stage"] = _ratchet_stop(candidate, state, config)
             state["peak"] = (max(state["peak"] or high, high) if sign > 0
                              else min(state["peak"] or low, low))
-        stop = state["stop"] if ratchet else float(candidate["stop"])
+        stop = state["stop"] if ladder_on else float(candidate["stop"])
         hit_stop = low <= stop if sign > 0 else high >= stop
         if hit_stop or emergency:
             reason = "stop_loss"
-            if hit_stop and ratchet and state["ratchet_stage"] == 1:
+            if hit_stop and ladder_on and state["ratchet_stage"] == 1:
                 reason = "ratchet_breakeven"
-            elif hit_stop and ratchet and state["ratchet_stage"] >= 2:
+            elif hit_stop and ladder_on and state["ratchet_stage"] >= 2:
                 reason = "ratchet_lock"
             _add_exit(state, state["remaining"], stop if hit_stop else price,
                       reason if hit_stop else "emergency", observation["at"])
