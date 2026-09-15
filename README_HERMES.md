@@ -345,7 +345,46 @@ protocol file will happily write its final push in English otherwise.
     the prompt banned those files. Only the verdict-quarantine class (`no live review`) and
     `sl_inside_atr` were still active.
 
-19. Lessons (advisory, never live): a closed trade should not be forgotten the moment it
+19. Measure gross before costs, and always against a null control. Two habits that would have
+    saved this project's earlier reversals:
+
+    *Gross first.* The mechanical candidate population scores gross **+0.0498R** - essentially
+    zero BEFORE any cost assumption - so "no edge" holds regardless of how the cost model is
+    calibrated. The 4.5x friction overestimate was real and worth fixing, but it was never the
+    reason the entry logic fails to make money. Reading gross first would have made that
+    obvious without the round trip.
+
+    *Null control.* The population is credibly negative at the policy horizon (54 blocks,
+    95% CI [-0.54, -0.12]R, P(net<=0)=0.999), but a negative number alone does not say whether
+    the signals fail to SELECT entries or the exit template loses on ANY entry - and those
+    demand opposite responses. So rebuild the same arm with entries chosen by a seeded coin:
+    signals -0.3784R vs random -0.3591R, difference -0.0194R, and reversing the direction is
+    also negative (-0.3992R). The exit mix is nearly identical either way (stop_loss 66% vs
+    67%). So the loss is the TEMPLATE, not the selection: tuning A/B/C cannot help, and a
+    (stop, target, hold) grid on an entry-agnostic arm is gross-negative in every cell. Only a
+    signal carrying real directional information changes that.
+20. A hardcoded measurement window is a silent lie about the strategy. `replay.py` ran with
+    `horizon=16`, which at the observed 900s scan cadence is 4.0 HOURS, while policy holds
+    `close_at_hours=48` and the five settled trades ran 0.3h-48.0h. The rig was therefore
+    closing 79% of simulated trades on a truncation the live system never applies, and
+    reporting the truncation as the outcome: 4h gross +0.0162R vs 48h gross -0.1725R. Note the
+    direction - the truncation was FLATTERING the strategy, so it hid nothing and the earlier
+    "no edge" verdict was right for the wrong reason and at the wrong magnitude. `policy_horizon`
+    now derives the window from `close_at_hours`, and a test pins the window to the policy so
+    the two cannot decouple again.
+21. Changing a measurement rule must change the evidence version. `shadow_id` embeds
+    `simulation_version` and `replay` never overwrites an existing `shadow_result`, while
+    `_strategy_evidence` keeps only records whose version matches. So a corrected horizon under
+    the old version would have been silently discarded in favour of the stale 4h record it
+    collided with - the rig would have kept repeating the wrong numbers while appearing to
+    recompute. `EVIDENCE_MODEL_VERSION` moved to `execution-model-4` in the same commit.
+22. Report how many blocks a bootstrap actually resampled. Condition C looked like a discovery
+    (gross +0.2784R at 4h, net +0.1147R, win 66.9%) but it is the best cell of a 9-15 cell scan
+    whose sign flips with the horizon (+0.4184R at 24h, +0.0127R at 48h) and whose halves
+    disagree (-0.1715R / +0.6508R). A block bootstrap reported P(net<=0)=0.000 - produced by
+    resampling THREE 25-wide blocks, which cannot generate a p-value at all. The fix is to have
+    the bootstrap return its block count and to refuse to quote an interval below ~8 blocks.
+23. Lessons (advisory, never live): a closed trade should not be forgotten the moment it
     settles, but an agent must not decide what becomes operational memory either. Run
     `python scripts/lessons.py wake` from a monitor-gated cron — it is silent unless a new trade
     settled and the last review is older than its interval, so idle time costs zero tokens. On
