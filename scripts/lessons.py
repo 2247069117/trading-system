@@ -363,13 +363,30 @@ def wake_policy(config=None):
 
 
 def context(store, config=None):
-    """The deterministic evidence bundle handed to the lesson author."""
+    """The deterministic evidence bundle handed to the lesson author.
+
+    `exit_classification` is included deliberately: the raw trade records name an
+    exit reason but not its *mechanism*, and a stop-out closes as `exchange_flat`
+    with no strategy order when the exchange-native stop triggers — indistinguishable
+    from a forced reduction unless the deterministic layer's own reading is shown.
+    A first real lesson inferred liquidation from that ambiguity and stated it as
+    fact, so the mechanism is now handed over instead of guessed at.
+    """
     from analytics import summarize
+    from stop_cooldown import history as classified_history
 
     settled = store.all("trade_result")
     return {"schema_version": 1, "generated_at": utcnow(),
             "settled_trades": len(settled),
             "recent_trades": settled[-20:],
+            "exit_classification": classified_history(store),
+            "exit_classification_note": (
+                "Authoritative mechanism for every closed execution. `evidence` values: "
+                "`exchange_native_stop` = the reduce-only stop on the exchange triggered "
+                "(not a liquidation, not a forced reduction); `executor_stop` = the local "
+                "soft stop fired; `strategy_close:<reason>` = the strategy closed it on "
+                "its own terms. Base any causal claim on this field, never on inference "
+                "from `exit_reason` alone."),
             "analytics": summarize(store),
             "active_lessons": active_lessons(store),
             "baseline_lessons": [lesson for lesson in load_lessons(store) if lesson.get("is_baseline")],

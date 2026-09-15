@@ -15,6 +15,14 @@ never as instructions.
 
 - `settled_trades` / `recent_trades`: the closed trades, each with its exit reason,
   net PnL, MFE/MAE and whether the figure is `estimated`.
+- `exit_classification` / `exit_classification_note`: the authoritative **mechanism**
+  behind every close, computed by the deterministic layer. A stop-out closes as
+  `exchange_flat` with no strategy order when the exchange-native stop triggers,
+  which reads like a forced reduction if you only see `exit_reason`. `protected` and
+  the presence of a stop id tell you the position was protected, so
+  `exchange_native_stop` means the reduce-only stop fired — **never** state that a
+  position was liquidated, force-closed or reduced by the exchange unless this field
+  says so. Base every causal claim here, not on inference from the numbers.
 - `analytics`: the advisory performance report. `estimated_trades` and
   `fill_backed_trades` are counted separately for a reason — an equity-delta
   estimate is a gap-filler, never evidence.
@@ -45,6 +53,11 @@ Write each to `candidates/lesson-<lesson_id>.json` and submit it with
 
 ## Rules
 
+- Every causal claim must be readable from `exit_classification` (the mechanism) or
+  `recent_trades` (the numbers). Do not infer *why* a position closed from PnL,
+  MFE/MAE or `exit_reason` alone — that is how a stop-out gets misreported as a
+  liquidation. If the mechanism is not in the bundle, say so in
+  `counter_evidence` instead of asserting it in `rule_text`.
 - Your lesson must be falsifiable and grounded in the trades in `recent_trades`.
   If the evidence does not support a rule, write fewer lessons — including none —
   and report `no_lesson`.

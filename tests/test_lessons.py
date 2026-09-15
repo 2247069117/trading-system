@@ -299,6 +299,31 @@ class LessonShieldTests(unittest.TestCase):
         self.assertTrue(value["red_lines"])
         self.assertEqual(value["ttl_days_range"], [MIN_TTL_DAYS, MAX_TTL_DAYS])
 
+    def test_the_context_carries_the_deterministic_exit_mechanism(self):
+        """The author must not have to infer *why* a position closed.
+
+        A stop-out closes as `exchange_flat` with no strategy order, which reads
+        like a forced reduction from the raw numbers alone; a first real lesson
+        asserted a liquidation on exactly that ambiguity.
+        """
+        store = self.store
+        now = datetime.now(timezone.utc).timestamp()
+        execution = {"id": "e" * 32, "proposal_id": "p" * 32, "state": "closed",
+                     "created_at": now - 3600, "closed_at": now - 60,
+                     "exit_reason": "exchange_flat", "orders": [],
+                     "proposal": {"symbol": "SOL-USDT-SWAP", "direction": "long"}}
+        store.put("execution", execution["id"], execution)
+        value = context(store)
+        self.assertIn("exit_classification", value)
+        self.assertIn("exit_classification_note", value)
+        entries = value["exit_classification"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["evidence"], "exchange_native_stop")
+        self.assertEqual(entries[0]["exit_reason"], "exchange_flat")
+        # The note must forbid the exact wrong claim that was produced.
+        note = value["exit_classification_note"]
+        self.assertIn("not a liquidation", note)
+
 
 if __name__ == "__main__":
     unittest.main()
