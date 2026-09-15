@@ -26,9 +26,10 @@ sys.path.insert(0, str(Path(__file__).parent))
 from common import Store, canonical, digest
 from support import clear_env, restore_env
 from lessons import (MAX_TTL_DAYS, MIN_SAMPLE_SIZE, MIN_TTL_DAYS, MemoryConflictError,
-                     MemoryCorruptError, active_lessons, admit, audit_lesson, context,
-                     ensure_baseline, evidence_catalog, is_expired, load_lessons, load_refusals,
-                     peek, render, retire, rollback_to_baseline, snapshot, wake)
+                     MemoryCorruptError, active_lessons, admit, audit_lesson,
+                     audit_rule_counts, context, ensure_baseline, evidence_catalog,
+                     is_expired, load_lessons, load_refusals, peek, render, retire,
+                     rollback_to_baseline, snapshot, wake)
 
 
 class LessonShieldTests(unittest.TestCase):
@@ -288,6 +289,72 @@ class LessonShieldTests(unittest.TestCase):
         self.assertTrue(entry["protected"])
         self.assertEqual(entry["strategy_orders"], [])
         self.assertEqual(entry["stop_out"], True)
+
+    # ------------------------------------------------------- numeric claims in prose
+
+    def test_a_count_in_the_rule_text_must_match_the_tally(self):
+        """The exact wrong lesson: "3 笔 exchange_native_stop" when the tally was 2."""
+        self.seed_evidence(2, mechanism_reason="exchange_flat")
+        counts = evidence_catalog(self.store)["mechanism_counts"]
+        ok, detail = audit_rule_counts("3 笔 exchange_native_stop 表明存在结构性问题", counts)
+        self.assertFalse(ok)
+        self.assertIn("3", detail)
+        self.assertIn("exchange_native_stop", detail)
+
+    def test_a_count_matching_the_tally_or_the_evidence_set_is_accepted(self):
+        self.seed_evidence(2, mechanism_reason="exchange_flat")
+        counts = evidence_catalog(self.store)["mechanism_counts"]
+        # 2 matches both the mechanism tally and the cited evidence count.
+        ok, _ = audit_rule_counts("2 笔 exchange_native_stop 说明结构问题", counts, evidence_count=2)
+        self.assertTrue(ok)
+        # A count equal to the cited evidence set is accepted even if the mechanism
+        # tally differs, because the lesson may be scoped to what it cites.
+        ok, _ = audit_rule_counts("本批 2 笔均如此", counts, evidence_count=2)
+        self.assertTrue(ok)
+
+    def test_rule_text_without_counts_is_unaffected(self):
+        ok, detail = audit_rule_counts("回踩 ATR 中轨入场优于追高突破", {"exchange_native_stop": 2})
+        self.assertTrue(ok)
+        self.assertEqual(detail, "")
+
+    def test_thresholds_and_percentages_in_the_text_are_not_treated_as_counts(self):
+        """Only trade counts are checked; thresholds and ratios are legitimate."""
+        ok, _ = audit_rule_counts("MFE ≥ 1% 时应评估锁盈；杠杆上限 3，风险 0.5%",
+                                  {"exchange_native_stop": 2}, evidence_count=2)
+        self.assertTrue(ok)
+
+    def test_a_sound_lesson_mentioning_regimes_is_not_refused(self):
+        """A false refusal is as bad as a false admission.
+
+        `个`/`次` describe regimes, retries and attempts legitimately; only
+        unambiguous trade counters are checked.
+        """
+        counts = {"exchange_native_stop": 2}
+        ok, _ = audit_rule_counts("跨 3 个 regime 验证后该形态仍成立", counts, evidence_count=2)
+        self.assertTrue(ok)
+        ok, _ = audit_rule_counts("经历 2 次加仓后止损被扫出", counts, evidence_count=2)
+        self.assertTrue(ok)
+
+    def test_a_count_with_no_settled_trades_is_refused(self):
+        ok, detail = audit_rule_counts("5 笔交易的共性", {})
+        self.assertFalse(ok)
+        self.assertIn("no settled trades", detail)
+
+    def test_admission_refuses_a_lesson_with_an_unverifiable_count(self):
+        ids = self.seed_evidence(2, mechanism_reason="exchange_flat")
+        record = admit(self.store, self.lesson(
+            rule_text="3 笔 exchange_native_stop 表明保护性移损缺失是失血主因",
+            sample_size=3, evidence=ids))
+        self.assertEqual(record["state"], "refused")
+        self.assertEqual(record["refusal"], "unverifiable_count")
+        self.assertEqual(active_lessons(self.store), [])
+
+    def test_admission_accepts_a_lesson_whose_count_matches(self):
+        ids = self.seed_evidence(2, mechanism_reason="exchange_flat")
+        record = admit(self.store, self.lesson(
+            rule_text="2 笔 exchange_native_stop 表明该形态在震荡市反复失效",
+            sample_size=2, evidence=ids))
+        self.assertEqual(record["state"], "active")
 
     # ------------------------------------------------------------------ control
 

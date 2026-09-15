@@ -113,6 +113,46 @@ def audit_lesson(rule_text, sample_size=1):
     return True, "passed", ""
 
 
+# A count written into the rule text, e.g. "3 笔 exchange_native_stop" or "2 trades".
+# The prose is the one place a number can still be asserted without being verified,
+# so the counts it claims are checked against the deterministic tally. Only
+# unambiguous trade counters are matched: `个`/`次` are deliberately excluded
+# because they legitimately describe regimes, retries and attempts, and flagging
+# those would refuse sound lessons.
+COUNT_PATTERN = re.compile(r"(\d+)\s*(?:笔|trades?|closes?)")
+
+
+def audit_rule_counts(rule_text, counts, evidence_count=None, total_settled=None):
+    """Check numeric claims in `rule_text` against the deterministic tally.
+
+    Evidence ids are verified, but the prose still asserts counts of its own, and a
+    real lesson wrote "3 笔 exchange_native_stop" when the tally was 2. Any number
+    in the text that claims a trade count must be one the book actually supports:
+    a mechanism tally, the number of cited evidence items, or the total settled
+    count (a lesson may legitimately describe its whole sample before narrowing).
+
+    Returns `(ok, detail)`. Only counts are checked — a lesson may legitimately
+    mention thresholds, percentages or days.
+    """
+    numbers = {int(match.group(1)) for match in COUNT_PATTERN.finditer(str(rule_text or ""))}
+    if not numbers:
+        return True, ""
+    allowed = set(counts.values())
+    if evidence_count is not None:
+        allowed.add(int(evidence_count))
+    if total_settled is not None:
+        allowed.add(int(total_settled))
+    if not allowed:
+        return False, ("rule text claims a trade count (%s) but the book has no settled "
+                       "trades to support it" % sorted(numbers))
+    unsupported = sorted(number for number in numbers if number not in allowed)
+    if unsupported:
+        return False, ("rule text claims trade counts %s that the book does not support "
+                       "(mechanism counts: %s; allowed: %s)"
+                       % (unsupported, counts, sorted(allowed)))
+    return True, ""
+
+
 # ------------------------------------------------------------------------- store
 
 def _parse(value):
@@ -276,6 +316,15 @@ def admit(store, lesson, *, source=None, expected_version=None, now=None):
         return _refuse(store, lesson_id, "unverifiable_evidence",
                        "cites executions that are not in the book: " + ", ".join(unknown[:5]),
                        base, rule_text=lesson["rule_text"], sample_size=lesson["sample_size"])
+
+    # The prose is the last place a count can be asserted unverified.
+    catalog = evidence_catalog(store)
+    counts_ok, counts_detail = audit_rule_counts(
+        lesson["rule_text"], catalog["mechanism_counts"], evidence_count=len(facts),
+        total_settled=len(store.all("trade_result")))
+    if not counts_ok:
+        return _refuse(store, lesson_id, "unverifiable_count", counts_detail, base,
+                       rule_text=lesson["rule_text"], sample_size=lesson["sample_size"])
 
     ttl = max(MIN_TTL_DAYS, min(MAX_TTL_DAYS, int(lesson["ttl_days"])))
     record = {**base, "lesson_id": lesson_id, "state": "active", "shield_status": "passed",
