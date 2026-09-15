@@ -68,6 +68,24 @@ class PromptProtocolTests(unittest.TestCase):
         self.assertIn("Do not try to phrase around it", prompt)
         self.assertIn("the schema rejects them", prompt)
 
+    def test_lesson_writer_prompt_requires_machine_verifiable_evidence(self):
+        """Evidence is execution ids, not prose, and counts are never hand-made.
+
+        A first real lesson wrote prose evidence, miscounted its own evidence set
+        ("3 笔 exchange_native_stop" when the count was 2) and cited a
+        strategy-issued `circuit_breaker` close as `exchange_flat`. The contract
+        now makes the book itself the source of every cited fact.
+        """
+        prompt = (self.scripts / "lesson_writer_prompt.md").read_text(encoding="utf-8")
+        self.assertIn("`execution_id`", prompt)
+        self.assertIn("evidence_catalog", prompt)
+        self.assertIn("evidence_mechanism_counts", prompt)
+        self.assertIn("verbatim", prompt)
+        self.assertIn("unverifiable_evidence", prompt)
+        # And the liquidation misreading stays explicitly forbidden.
+        self.assertIn("liquidation", prompt)
+        self.assertIn("forced reduction", prompt)
+
     def test_lesson_writer_prompt_is_not_part_of_the_strategy_identity(self):
         # Same rule as the other advisory prompts: only proposer_prompt.md is
         # hashed, so this prompt can change without a strategy_version bump.

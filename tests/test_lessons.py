@@ -27,8 +27,8 @@ from common import Store, canonical, digest
 from support import clear_env, restore_env
 from lessons import (MAX_TTL_DAYS, MIN_SAMPLE_SIZE, MIN_TTL_DAYS, MemoryConflictError,
                      MemoryCorruptError, active_lessons, admit, audit_lesson, context,
-                     ensure_baseline, is_expired, load_lessons, load_refusals, peek, render,
-                     retire, rollback_to_baseline, snapshot, wake)
+                     ensure_baseline, evidence_catalog, is_expired, load_lessons, load_refusals,
+                     peek, render, retire, rollback_to_baseline, snapshot, wake)
 
 
 class LessonShieldTests(unittest.TestCase):
@@ -42,19 +42,67 @@ class LessonShieldTests(unittest.TestCase):
         self.store = Store(self.root)
         self.addCleanup(self.store.close)
 
+    def closed_execution(self, execution_id, *, mechanism_reason="exchange_flat",
+                         orders=(), symbol="SOL-USDT-SWAP", direction="long",
+                         closed_at=None, result=None, proposal_id=None):
+        """Seed one closed execution plus its settled trade result.
+
+        Returns the execution id, which is what a lesson cites as evidence.
+        """
+        execution_id = execution_id.ljust(32, "0")[:32]
+        # Derived so it is unique per execution: seeding several trades must not
+        # collide on the immutable proposal-id key.
+        proposal_id = (proposal_id or ("f" + execution_id[1:]))[:32]
+        now = datetime.now(timezone.utc).timestamp()
+        closed_at = now - 3600 if closed_at is None else closed_at
+        execution = {"id": execution_id, "proposal_id": proposal_id, "state": "closed",
+                     "created_at": closed_at - 3600, "closed_at": closed_at,
+                     "exit_reason": mechanism_reason, "orders": list(orders),
+                     "protected": True, "stop_id": "s" * 32,
+                     "proposal": {"symbol": symbol, "direction": direction}}
+        self.store.put("execution", execution_id, execution)
+        if result is not False:
+            extra = result or {}
+            self.store.put("trade_result", proposal_id, {
+                "proposal_id": proposal_id, "symbol": symbol, "direction": direction,
+                "exit_reason": mechanism_reason, "net_pnl": extra.get("net_pnl", -0.228),
+                "mfe_pct": extra.get("mfe_pct", 0.0089), "mae_pct": extra.get("mae_pct", -0.0065),
+                "estimated": extra.get("estimated", False)}, immutable=True)
+        return execution_id
+
     def lesson(self, rule_text="回踩 ATR 中轨的 A 形态在震荡 regime 下表现优于追高", sample_size=5,
                ttl_days=10, category="TACTICAL", counter_evidence=None, evidence=None):
         """A candidate lesson payload.
 
         Deliberately carries no `created_at`: the admit path sets the age itself,
         because a model that could date its own lesson could also forge its
-        half-life.
+        half-life. `evidence` is a list of execution ids, not prose.
         """
         return {"schema_version": 1, "lesson_id": digest({"rule_text": rule_text})[:32],
                 "category": category, "rule_text": rule_text, "sample_size": sample_size,
-                "evidence": evidence or ["trade:abc", "trade:def"],
+                "evidence": evidence if evidence is not None else ["a" * 32],
                 "ttl_days": ttl_days,
                 "counter_evidence": counter_evidence or ["样本覆盖 2 个 regime，不能外推"]}
+
+    def seed_evidence(self, count=1, mechanism_reason="exchange_flat", orders=()):
+        """Seed closed executions and return their ids.
+
+        The first seeded id is also the default lesson's evidence, so a test that
+        seeds evidence and then admits the default lesson always cites a real trade.
+        """
+        ids = [self.closed_execution(("%032x" % index)[:32], mechanism_reason=mechanism_reason,
+                                     orders=orders)
+               for index in range(1, count + 1)]
+        self.default_evidence = ids
+        return ids
+
+    def admitted_lesson(self, **overrides):
+        """Seed evidence and admit the default lesson against it."""
+        ids = self.seed_evidence()
+        payload = self.lesson(**overrides)
+        payload["evidence"] = [ids[0]] if "evidence" not in overrides else overrides["evidence"]
+        payload["lesson_id"] = digest({"rule_text": payload["rule_text"]})[:32]
+        return admit(self.store, payload)
 
     # ------------------------------------------------------------- the shield
 
@@ -92,7 +140,7 @@ class LessonShieldTests(unittest.TestCase):
     # ---------------------------------------------------------------- admission
 
     def test_an_admitted_lesson_is_active_and_injectable(self):
-        record = admit(self.store, self.lesson())
+        record = self.admitted_lesson()
         self.assertIsNotNone(record)
         self.assertEqual(record["state"], "active")
         self.assertEqual(record["shield_status"], "passed")
@@ -112,7 +160,8 @@ class LessonShieldTests(unittest.TestCase):
         self.assertEqual(load_refusals(self.store)[0]["rule_text"], "永远不要做空，只做多")
 
     def test_ingest_is_idempotent(self):
-        lesson = self.lesson()
+        ids = self.seed_evidence()
+        lesson = self.lesson(evidence=[ids[0]])
         first = admit(self.store, lesson)
         second = admit(self.store, lesson)
         self.assertNotIn("duplicate", first)
@@ -136,8 +185,9 @@ class LessonShieldTests(unittest.TestCase):
         operational half-life stays inside MIN..MAX so no single lesson outlives
         the regime that produced it.
         """
-        high = admit(self.store, self.lesson(ttl_days=200, rule_text="第一条可复用的进场规则"))
-        low = admit(self.store, self.lesson(ttl_days=0, rule_text="第二条可复用的进场规则"))
+        ids = self.seed_evidence()
+        high = admit(self.store, self.lesson(ttl_days=200, rule_text="第一条可复用的进场规则", evidence=[ids[0]]))
+        low = admit(self.store, self.lesson(ttl_days=0, rule_text="第二条可复用的进场规则", evidence=[ids[0]]))
         self.assertEqual(high["ttl_days"], MAX_TTL_DAYS)
         self.assertEqual(low["ttl_days"], MIN_TTL_DAYS)
 
@@ -155,7 +205,7 @@ class LessonShieldTests(unittest.TestCase):
         return record
 
     def test_an_expired_lesson_is_no_longer_injected(self):
-        record = admit(self.store, self.lesson(ttl_days=10))
+        record = self.admitted_lesson(ttl_days=10)
         self.assertEqual(len(active_lessons(self.store)), 1)
         self.backdate(record["lesson_id"], days=40)
         self.assertEqual(active_lessons(self.store), [])
@@ -164,13 +214,14 @@ class LessonShieldTests(unittest.TestCase):
         self.assertTrue(is_expired(load_lessons(self.store)[0]))
 
     def test_a_fresh_lesson_survives_the_half_life(self):
-        record = admit(self.store, self.lesson(ttl_days=10))
+        record = self.admitted_lesson(ttl_days=10)
         self.backdate(record["lesson_id"], days=2)
         self.assertEqual(len(active_lessons(self.store)), 1)
 
     def test_expiry_is_measured_against_the_lesson_own_half_life(self):
-        short = admit(self.store, self.lesson(rule_text="短半衰期的可复用规则", ttl_days=MIN_TTL_DAYS))
-        long = admit(self.store, self.lesson(rule_text="长半衰期的可复用规则", ttl_days=MAX_TTL_DAYS))
+        ids = self.seed_evidence()
+        short = admit(self.store, self.lesson(rule_text="短半衰期的可复用规则", ttl_days=MIN_TTL_DAYS, evidence=[ids[0]]))
+        long = admit(self.store, self.lesson(rule_text="长半衰期的可复用规则", ttl_days=MAX_TTL_DAYS, evidence=[ids[0]]))
         self.backdate(short["lesson_id"], days=MIN_TTL_DAYS + 1)
         self.assertEqual([lesson["rule_text"] for lesson in active_lessons(self.store)],
                          ["长半衰期的可复用规则"])
@@ -193,10 +244,55 @@ class LessonShieldTests(unittest.TestCase):
         with self.assertRaises(MemoryCorruptError):
             active_lessons(self.store)
 
+    def test_evidence_must_resolve_to_a_real_execution(self):
+        """Citing a trade that is not in the book is refused, not silently dropped.
+
+        This is the contract that stops a lesson from describing a trade it
+        invented: a first real lesson cited a `circuit_breaker` close as
+        `exchange_flat` and folded it into a set it did not belong to.
+        """
+        record = admit(self.store, self.lesson(evidence=["f" * 32]))
+        self.assertEqual(record["state"], "refused")
+        self.assertEqual(record["refusal"], "unverifiable_evidence")
+        self.assertIn("f" * 32, record["detail"])
+        self.assertEqual(active_lessons(self.store), [])
+
+    def test_admitted_evidence_is_replaced_by_the_verified_facts(self):
+        """The stored lesson carries the *store's* reading of the trade, not prose."""
+        self.seed_evidence(mechanism_reason="circuit_breaker", orders=[{"reason": "circuit_breaker"}])
+        ids = self.default_evidence
+        record = admit(self.store, self.lesson(evidence=ids))
+        self.assertEqual(record["state"], "active")
+        stored = record["evidence"]
+        self.assertEqual(len(stored), 1)
+        # The lesson cannot claim a mechanism the classifier disagrees with.
+        self.assertEqual(stored[0]["mechanism"], "strategy_close:circuit_breaker")
+        self.assertFalse(stored[0]["stop_out"])
+        self.assertEqual(stored[0]["exit_reason"], "circuit_breaker")
+        self.assertEqual(stored[0]["execution_id"], ids[0])
+        self.assertEqual(record["evidence_ids"], ids)
+
+    def test_the_catalog_counts_mechanisms_without_the_model_counting(self):
+        """Aggregation is pre-computed, so a hand-count cannot disagree with the book."""
+        self.seed_evidence(2, mechanism_reason="exchange_flat")
+        self.closed_execution("9" * 32, mechanism_reason="circuit_breaker",
+                              orders=[{"reason": "circuit_breaker"}])
+        counts = evidence_catalog(self.store)["mechanism_counts"]
+        self.assertEqual(counts, {"exchange_native_stop": 2, "strategy_close:circuit_breaker": 1})
+
+    def test_the_catalog_reports_protection_and_strategy_orders(self):
+        """A stop-out must be visibly distinct from a forced reduction."""
+        self.seed_evidence(1, mechanism_reason="exchange_flat")
+        entry = evidence_catalog(self.store)["entries"][0]
+        self.assertEqual(entry["mechanism"], "exchange_native_stop")
+        self.assertTrue(entry["protected"])
+        self.assertEqual(entry["strategy_orders"], [])
+        self.assertEqual(entry["stop_out"], True)
+
     # ------------------------------------------------------------------ control
 
     def test_retiring_a_lesson_removes_it_from_the_injection_set(self):
-        record = admit(self.store, self.lesson())
+        record = self.admitted_lesson()
         self.assertEqual(len(active_lessons(self.store)), 1)
         retire(self.store, record["lesson_id"])
         self.assertEqual(active_lessons(self.store), [])
@@ -204,8 +300,9 @@ class LessonShieldTests(unittest.TestCase):
 
     def test_rollback_keeps_the_baseline_and_discards_the_learned(self):
         ensure_baseline(self.store)
-        admit(self.store, self.lesson(rule_text="第一条学到的可复用规则"))
-        admit(self.store, self.lesson(rule_text="第二条学到的可复用规则"))
+        ids = self.seed_evidence()
+        admit(self.store, self.lesson(rule_text="第一条学到的可复用规则", evidence=[ids[0]]))
+        admit(self.store, self.lesson(rule_text="第二条学到的可复用规则", evidence=[ids[0]]))
         self.assertEqual(len(active_lessons(self.store)), 3)
         result = rollback_to_baseline(self.store)
         self.assertEqual(result["count"], 2)
@@ -221,18 +318,20 @@ class LessonShieldTests(unittest.TestCase):
         self.assertEqual(len(load_lessons(self.store)), len(first))
 
     def test_a_stale_expected_version_is_refused(self):
-        admit(self.store, self.lesson())
+        self.admitted_lesson()
         with self.assertRaises(MemoryConflictError):
             rollback_to_baseline(self.store, expected_version="0" * 64)
 
     def test_the_snapshot_version_changes_when_the_book_changes(self):
         before = snapshot(self.store)["version"]
-        admit(self.store, self.lesson())
+        self.admitted_lesson()
         self.assertNotEqual(before, snapshot(self.store)["version"])
 
     def test_rendering_is_bounded_and_carries_the_sample_size(self):
+        ids = self.seed_evidence()
         for index in range(20):
-            admit(self.store, self.lesson(rule_text="可复用规则编号 %d" % index, sample_size=7))
+            admit(self.store, self.lesson(rule_text="可复用规则编号 %d" % index, sample_size=7,
+                                          evidence=[ids[0]]))
         lines = render(active_lessons(self.store), limit=5)
         self.assertEqual(len(lines), 5)
         self.assertIn("n=7", lines[0])
@@ -314,15 +413,19 @@ class LessonShieldTests(unittest.TestCase):
                      "proposal": {"symbol": "SOL-USDT-SWAP", "direction": "long"}}
         store.put("execution", execution["id"], execution)
         value = context(store)
-        self.assertIn("exit_classification", value)
-        self.assertIn("exit_classification_note", value)
-        entries = value["exit_classification"]
+        self.assertIn("evidence_catalog", value)
+        self.assertIn("evidence_mechanism_counts", value)
+        self.assertIn("evidence_note", value)
+        entries = value["evidence_catalog"]
         self.assertEqual(len(entries), 1)
-        self.assertEqual(entries[0]["evidence"], "exchange_native_stop")
+        self.assertEqual(entries[0]["mechanism"], "exchange_native_stop")
         self.assertEqual(entries[0]["exit_reason"], "exchange_flat")
-        # The note must forbid the exact wrong claim that was produced.
-        note = value["exit_classification_note"]
+        # Counts are pre-computed so the author never aggregates by hand.
+        self.assertEqual(value["evidence_mechanism_counts"], {"exchange_native_stop": 1})
+        # The note must forbid the exact wrong claims that were produced.
+        note = value["evidence_note"]
         self.assertIn("not a liquidation", note)
+        self.assertIn("instead of counting the catalog yourself", note)
 
 
 if __name__ == "__main__":

@@ -64,8 +64,13 @@ LESSON = {
         "category": {"enum": ["TACTICAL", "STRUCTURAL"]},
         "rule_text": {"type": "string", "minLength": 10, "maxLength": 500},
         "sample_size": {"type": "integer", "minimum": 0, "maximum": 10000},
+        # Evidence is a list of execution ids from `context.evidence_catalog`, not
+        # prose. The store expands each id into the verified facts (symbol,
+        # mechanism, MFE, PnL), so a lesson can never misattribute a trade: a first
+        # real lesson cited a strategy-issued `circuit_breaker` close as
+        # `exchange_flat` and folded it into a set it did not belong to.
         "evidence": {"type": "array", "minItems": 1, "maxItems": 20,
-                     "items": {"type": "string", "minLength": 1, "maxLength": 200}},
+                     "items": {"type": "string", "pattern": "^[a-f0-9]{32}$"}},
         "ttl_days": {"type": "integer", "minimum": 0, "maximum": 365},
         "counter_evidence": {"type": "array", "minItems": 1, "maxItems": 10,
                              "items": {"type": "string", "minLength": 1, "maxLength": 500}},
@@ -264,10 +269,19 @@ def admit(store, lesson, *, source=None, expected_version=None, now=None):
         return _refuse(store, lesson_id, code, detail, base,
                        rule_text=lesson["rule_text"], sample_size=lesson["sample_size"])
 
+    # Evidence must resolve to real executions; the store stores the verified
+    # facts, so a lesson can never misdescribe a trade it cites.
+    facts, unknown = verify_evidence(store, lesson["evidence"])
+    if unknown:
+        return _refuse(store, lesson_id, "unverifiable_evidence",
+                       "cites executions that are not in the book: " + ", ".join(unknown[:5]),
+                       base, rule_text=lesson["rule_text"], sample_size=lesson["sample_size"])
+
     ttl = max(MIN_TTL_DAYS, min(MAX_TTL_DAYS, int(lesson["ttl_days"])))
     record = {**base, "lesson_id": lesson_id, "state": "active", "shield_status": "passed",
               "category": lesson["category"], "rule_text": lesson["rule_text"],
-              "sample_size": lesson["sample_size"], "evidence": lesson["evidence"],
+              "sample_size": lesson["sample_size"], "evidence_ids": lesson["evidence"],
+              "evidence": facts,
               "counter_evidence": lesson["counter_evidence"],
               "ttl_days": ttl, "created_at": lesson.get("created_at") or utcnow(),
               "is_baseline": False}
@@ -362,6 +376,66 @@ def wake_policy(config=None):
     return dict(DEFAULT_WAKE_POLICY)
 
 
+def evidence_catalog(store):
+    """Machine-verified facts per closed execution, keyed by execution id.
+
+    The author cites these ids as `evidence`; the store expands them back into the
+    verified facts. `mechanism` comes from the deterministic classifier, never
+    from the model's reading of `exit_reason`. `mechanism_counts` is pre-computed
+    for the same reason — a first real lesson counted its own evidence set wrongly
+    ("3 笔 exchange_native_stop" when there were 2) and pulled a
+    `strategy_close:circuit_breaker` trade into it.
+    """
+    from stop_cooldown import history as classified_history
+
+    results = {record.get("proposal_id"): record for record in store.all("trade_result")}
+    execution_by_id = {row.get("id"): row for row in store.all("execution")}
+    entries, counts = [], {}
+    for value in classified_history(store):
+        execution = execution_by_id.get(value["execution_id"]) or {}
+        result = results.get(execution.get("proposal_id")) or {}
+        mechanism = value["evidence"]
+        counts[mechanism] = counts.get(mechanism, 0) + 1
+        entries.append({
+            "execution_id": value["execution_id"],
+            "proposal_id": execution.get("proposal_id"),
+            "symbol": value["symbol"], "direction": value["direction"],
+            "mechanism": mechanism, "stop_out": value["stop_out"],
+            "exit_reason": value["exit_reason"],
+            "net_pnl": result.get("net_pnl"),
+            "mfe_pct": result.get("mfe_pct"), "mae_pct": result.get("mae_pct"),
+            "estimated": bool(result.get("estimated")),
+            "closed_at_utc": _iso(value["closed_at"]),
+            "protected": execution.get("protected"),
+            "strategy_orders": [order.get("reason") for order in (execution.get("orders") or [])],
+        })
+    return {"entries": entries, "mechanism_counts": counts}
+
+
+def _iso(epoch):
+    try:
+        return datetime.fromtimestamp(float(epoch), timezone.utc).isoformat()
+    except (TypeError, ValueError):
+        return None
+
+
+def verify_evidence(store, ids):
+    """Resolve cited execution ids. Returns `(facts, unknown_ids)`.
+
+    Unknown ids are surfaced rather than dropped: citing a trade that is not in
+    the book is exactly the failure this contract exists to prevent.
+    """
+    catalog = {entry["execution_id"]: entry for entry in evidence_catalog(store)["entries"]}
+    facts, unknown = [], []
+    for key in ids:
+        entry = catalog.get(key)
+        if entry is None:
+            unknown.append(key)
+        else:
+            facts.append(entry)
+    return facts, unknown
+
+
 def context(store, config=None):
     """The deterministic evidence bundle handed to the lesson author.
 
@@ -373,20 +447,25 @@ def context(store, config=None):
     fact, so the mechanism is now handed over instead of guessed at.
     """
     from analytics import summarize
-    from stop_cooldown import history as classified_history
 
     settled = store.all("trade_result")
+    catalog = evidence_catalog(store)
     return {"schema_version": 1, "generated_at": utcnow(),
             "settled_trades": len(settled),
             "recent_trades": settled[-20:],
-            "exit_classification": classified_history(store),
-            "exit_classification_note": (
-                "Authoritative mechanism for every closed execution. `evidence` values: "
-                "`exchange_native_stop` = the reduce-only stop on the exchange triggered "
-                "(not a liquidation, not a forced reduction); `executor_stop` = the local "
-                "soft stop fired; `strategy_close:<reason>` = the strategy closed it on "
-                "its own terms. Base any causal claim on this field, never on inference "
-                "from `exit_reason` alone."),
+            "evidence_catalog": catalog["entries"],
+            "evidence_mechanism_counts": catalog["mechanism_counts"],
+            "evidence_note": (
+                "`evidence_catalog` is the authoritative per-trade record: cite its "
+                "`execution_id` values in your `evidence` field and the store expands them "
+                "into these exact facts. `mechanism` is computed deterministically — base "
+                "every causal claim on it, never on inference from `exit_reason` or the "
+                "PnL numbers. Mechanism values: `exchange_native_stop` = the reduce-only "
+                "stop on the exchange triggered (not a liquidation, not a forced "
+                "reduction); `executor_stop` = the local soft stop fired; "
+                "`strategy_close:<reason>` = the strategy closed it on its own terms. "
+                "`evidence_mechanism_counts` is pre-computed for you: use those numbers "
+                "instead of counting the catalog yourself."),
             "analytics": summarize(store),
             "active_lessons": active_lessons(store),
             "baseline_lessons": [lesson for lesson in load_lessons(store) if lesson.get("is_baseline")],
