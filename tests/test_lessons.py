@@ -277,6 +277,18 @@ class LessonShieldTests(unittest.TestCase):
         now = datetime.now(timezone.utc)
         self.assertEqual(peek(self.store, now=now)["reason"], wake(self.store, now=now)["reason"])
 
+    def test_the_gate_accepts_both_a_datetime_and_an_epoch(self):
+        """The monitor passes an epoch; the tests pass a datetime. Both must work."""
+        self.settled_trade(1)
+        epoch = datetime.now(timezone.utc).timestamp()
+        self.assertTrue(peek(self.store, now=epoch)["wake"])
+        self.assertTrue(peek(self.store, now=datetime.now(timezone.utc))["wake"])
+        self.assertTrue(wake(self.store, now=epoch)["wake"])
+
+    def test_a_bogus_clock_is_corruption_not_a_silent_allow(self):
+        with self.assertRaises(MemoryCorruptError):
+            peek(self.store, now="not-a-time")
+
     def test_wake_can_be_forced(self):
         result = wake(self.store, now=datetime.now(timezone.utc), force=True)
         self.assertTrue(result["wake"])

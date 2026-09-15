@@ -124,16 +124,21 @@ def _parse(value):
 
 
 def _as_epoch(value, now=None):
-    """Seconds since the epoch. `None` means "now", so callers need no clock."""
+    """Seconds since the epoch, from an epoch number, ISO string or datetime.
+
+    `None` means "now", so callers need no clock.
+    """
     if value is None:
         value = now or datetime.now(timezone.utc)
     if isinstance(value, str):
         value = _parse(value)
-    if not isinstance(value, datetime):
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).timestamp()
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise MemoryCorruptError("expected a timestamp, got " + type(value).__name__)
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc).timestamp()
+    return float(value)
 
 
 def load_lessons(store):
