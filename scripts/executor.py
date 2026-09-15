@@ -4,7 +4,6 @@ import os
 import time
 import uuid
 
-import ratchet
 from alert import emit
 from common import digest, timestamp, utcnow
 from market import quote
@@ -68,14 +67,8 @@ class Engine:
             known_orders.add(execution["pending_close"].get("client_id"))
         unknown_orders = [row for row in pending
                           if row.get("instId") != symbol or row.get("clOrdId") not in known_orders]
-        # Ownership is the whole set of stop ids this execution has ever owned, not
-        # only the current one: a superseded stop whose cancel failed is still ours
-        # and still protective, so treating it as foreign would halt on a benign
-        # condition. A genuinely unknown algo is still an orphan.
-        owned = set(execution.get("stop_ids") or [])
-        owned.add(execution.get("stop_id"))
         unknown_algos = [row for row in algos
-                         if row.get("instId") != symbol or row.get("algoClOrdId") not in owned]
+                         if row.get("instId") != symbol or row.get("algoClOrdId") != execution.get("stop_id")]
         if unknown_orders or unknown_algos:
             self.halt("orphan exchange order or algo order")
             return False
@@ -119,21 +112,13 @@ class Engine:
         instrument = next(i for i in self.exchange.instruments() if i["instId"] == p["symbol"])
         plan = size_order(p, ticker, instrument, account, self.config, regime=regime)
         self.exchange.set_leverage(p["symbol"], p["leverage"])
-        # `stop_ids` records every stop id this execution has ever owned, from the
-        # first one onward, so `_finish` can cancel a superseded stop whose cancel
-        # failed mid-ratchet instead of leaking it past the position's life.
-        initial_stop_id = uuid.uuid4().hex
         e = {"id": uuid.uuid4().hex, "proposal_id": p["proposal_id"], "proposal": p,
              "state": "entry_requested", "mode": self.config["mode"], "plan": plan,
              "strategy_id": strategy_id, "strategy_version": strategy_version,
              "strategy_hash": strategy_hash,
              "account_equity": float(account["equity"]),
              "created_at": time.time(), "entry_id": uuid.uuid4().hex,
-             "stop_id": initial_stop_id, "stop_ids": [initial_stop_id], "orders": [],
-             "tp1_done": False, "time_reduced": False,
-             # Frozen per execution, like `mode`: flipping the config mid-trade must
-             # never change how an existing position is protected.
-             "ratchet_enabled": bool(self.config.get("profit_ratchet"))}
+             "stop_id": uuid.uuid4().hex, "orders": [], "tp1_done": False, "time_reduced": False}
         # Persist intent BEFORE the network request; a crash never permits a second entry.
         self.save(e)
         record["state"] = "executing"
@@ -170,13 +155,8 @@ class Engine:
 
     def _finish(self, e, reason):
         # Do not release the slot until every strategy-owned stop is cancelled.
-        # Every id this execution ever owned is cleaned up, not just the current one:
-        # a superseded stop whose cancel failed during a ratchet raise is still live
-        # on the exchange and must not outlive the position it protects.
-        owned = set(e.get("stop_ids") or [])
-        owned.add(e["stop_id"])
         for algo in self.exchange.algos(e["proposal"]["symbol"]):
-            if algo.get("algoClOrdId") in owned:
+            if algo.get("algoClOrdId") == e["stop_id"]:
                 self.exchange.cancel_stop(e["proposal"]["symbol"], algo["algoId"])
         e["exit_reason"] = e.get("exit_reason") or reason
         e["settlement"] = self._settle(e)
@@ -187,163 +167,22 @@ class Engine:
         self.store.put("proposal", e["proposal_id"], record)
         self.store.event("closed", e)
 
-    def stop_is_verified(self, e, size, algos=None, expected=None):
-        """Validate exchange-native protection without creating or modifying it.
-
-        The stop must sit at the execution's *effective* level, which is the plan
-        stop until the profit ratchet has raised it. Accepting only the plan stop
-        would treat a correctly ratcheted position as unprotected, and
-        `close_unprotected()` (watchdog) would then halt and close it - converting
-        a winning trade into an emergency exit. Accepting any level at all would
-        let a stop that had been widened out be read as protection, so the check is
-        exact equality against the level we believe we placed.
-        """
+    def stop_is_verified(self, e, size, algos=None):
+        """Validate exchange-native protection without creating or modifying it."""
         algos = self.exchange.algos(e["proposal"]["symbol"]) if algos is None else algos
         stops = [a for a in algos if a.get("algoClOrdId") == e["stop_id"]]
         expected_side = "sell" if e["proposal"]["direction"] == "long" else "buy"
-        # `expected` lets a caller judge a level it is about to adopt (the ratchet
-        # verifies its replacement before recording it as achieved). Default is the
-        # level we believe we already hold.
-        expected = dec(self.effective_stop(e) if expected is None else expected)
         for stop in stops:
             reduce_only = stop.get("reduceOnly")
             # OKX has returned this field as true, "true", 1, or omitted it on
             # older algo-order responses. The strategy client ID is the primary
             # ownership proof; price, side and size remain mandatory.
             reduce_ok = reduce_only is None or str(reduce_only).lower() in {"true", "1"}
-            if (dec(stop.get("slTriggerPx") or 0) == expected
+            if (dec(stop.get("slTriggerPx") or 0) == dec(e["plan"]["stop_price"])
                     and dec(stop.get("sz") or 0) >= size and stop.get("side") == expected_side
                     and reduce_ok):
                 return True
         return False
-
-    def effective_stop(self, e):
-        """The stop level this execution is actually protected by right now.
-
-        Reads the level the ratchet has *achieved and verified*, not the level the
-        ladder currently aspires to: after a failed replace the exchange still holds
-        the previous stop, and reporting the unplaced target would make
-        `stop_is_verified` fail and hand a winning position to `close_unprotected()`.
-
-        Never looser than the plan: the risk gate sized the position from
-        `plan["stop_price"]`, so anything that lowered protection after the fact
-        would silently invalidate that sizing.
-        """
-        base = e["plan"]["stop_price"]
-        achieved = e.get("ratchet_stop")
-        if not achieved:
-            return base
-        return ratchet.effective_stop(e["proposal"]["direction"], base, achieved)
-
-    def _plan_risk(self, e):
-        """Per-unit distance from entry to the plan stop - the R the plan was sized against."""
-        return abs(dec(e["entry_price"]) - dec(e["plan"]["stop_price"]))
-
-    def _peak_r(self, e):
-        """Favorable excursion so far in R, from the MFE the tick loop already tracks.
-
-        `mfe_pct` is stored as a favorable move (`max` against a sign-corrected
-        move), so it is already direction-independent and must NOT be re-signed:
-        multiplying a short's +3R excursion by -1 would report -3R and the ladder
-        would never fire for it.
-        """
-        risk = self._plan_risk(e)
-        if risk <= 0:
-            return 0.0
-        return float(dec(e["entry_price"]) * dec(e.get("mfe_pct") or 0) / risk)
-
-    def ratchet_raise(self, e, size):
-        """Move the native stop to the ladder level. Returns the new level, or None.
-
-        Ordering rule, and the reason this is not a two-line cancel+place: the
-        replacement is placed BEFORE the superseded stop is cancelled. OKX accepts
-        several conditional orders on one position; the opposite order leaves a
-        window with no stop at all, which is the single state this system exists to
-        prevent. Two live reduce-only stops cannot over-close the position, so the
-        price of place-first is one redundant order rather than an exposure window.
-
-        Only ever toward profit, and only from a verified state: a tightening
-        amendment is skipped while protection is missing, because the next tick's
-        `_stop()` owns that recovery and must not race a cancel.
-        """
-        if not e.get("ratchet_enabled"):
-            return None
-        direction = e["proposal"]["direction"]
-        current = dec(self.effective_stop(e))
-        if not self.stop_is_verified(e, dec(size)):
-            return None
-        locked = ratchet.locked_level(direction, e["entry_price"], self._plan_risk(e),
-                                     self._peak_r(e), self.config)
-        target = ratchet.effective_stop(direction, current, locked)
-        if not ratchet.is_tighter(direction, target, current):
-            return None
-        stop_id = uuid.uuid4().hex
-        body = {"instId": e["proposal"]["symbol"], "tdMode": "isolated", "posSide": "net",
-                "side": "sell" if direction == "long" else "buy", "ordType": "conditional",
-                "sz": str(size), "slTriggerPx": str(target), "slOrdPx": "-1",
-                "slTriggerPxType": "mark", "reduceOnly": "true", "algoClOrdId": stop_id}
-        previous_id, previous_level = e["stop_id"], current
-        self.store.event("stop_raise_intent", {**body, "from": str(previous_level)})
-        try:
-            self.store.event("stop_raise_response", self.exchange.place_stop(body))
-        except ExchangeError as error:
-            # Nothing was cancelled, so the previous stop is still the live
-            # protection and the execution needs no repair.
-            self.store.event("stop_raise_failed", {"from": str(previous_level), "to": str(target),
-                                                   "kept": previous_id, "error": str(error)})
-            return None
-        e["stop_id"] = stop_id
-        # Every id this execution has owned stays listed so `_finish` can clean up an
-        # orphan whose cancel failed; the execution must never outlive its own stops.
-        e.setdefault("stop_ids", []).append(stop_id)
-        self.save(e)
-        # Verify BEFORE recording the level as achieved and before cancelling: a
-        # level the exchange never accepted must not become the one `effective_stop`
-        # reports, or the next check would compare against a phantom.
-        if not self.stop_is_verified(e, dec(size), expected=target):
-            e["stop_id"] = previous_id
-            self.save(e)
-            self.store.event("stop_raise_unverified", {"stop_id": stop_id, "level": str(target),
-                                                       "kept": previous_id})
-            return None
-        e["ratchet_stop"] = float(target)
-        self.save(e)
-        self._retire_superseded(e)
-        self.store.event("stop_raised", {"execution_id": e["id"], "from": str(previous_level),
-                                         "to": str(target), "stop_id": stop_id,
-                                         "stage": ratchet.stage_for(self._peak_r(e), self.config)})
-        return float(target)
-
-    def _retire_superseded(self, e):
-        """Cancel every owned stop that is no longer the current one.
-
-        Called after each successful raise, so an orphan left by an earlier failed
-        cancel is retried on the next amendment instead of lingering until the
-        position closes. A failure here is not an emergency: the extra stop is
-        reduce-only and therefore protective, so it is recorded, not escalated.
-        """
-        current = e["stop_id"]
-        for stop_id in list(e.get("stop_ids") or []):
-            if stop_id != current:
-                self._cancel_stop_id(e, stop_id)
-
-    def _cancel_stop_id(self, e, stop_id):
-        """Cancel one owned stop, tolerating failure: a stray stop is not an emergency.
-
-        A cancel that does not go through leaves the position *more* protected than
-        intended, never less, so it is recorded and retried on the next amendment
-        rather than escalating to a halt.
-        """
-        try:
-            for algo in self.exchange.algos(e["proposal"]["symbol"]):
-                if algo.get("algoClOrdId") == stop_id:
-                    self.exchange.cancel_stop(e["proposal"]["symbol"], algo["algoId"])
-                    return True
-        except ExchangeError as error:
-            self.store.event("stop_cancel_failed", {"execution_id": e["id"], "stop_id": stop_id,
-                                                    "error": str(error)})
-            return False
-        return False  # already gone: the exchange-native stop fired or was cancelled
 
     def _stop(self, e, size):
         if self.stop_is_verified(e, size):
@@ -358,10 +197,7 @@ class Engine:
         expected_side = "sell" if e["proposal"]["direction"] == "long" else "buy"
         body = {"instId": e["proposal"]["symbol"], "tdMode": "isolated", "posSide": "net",
                 "side": expected_side, "ordType": "conditional", "sz": str(size),
-                # Re-place at the effective level, not the plan level: after a ratchet
-                # raise, restoring the original stop would silently give back the
-                # protection the ladder had already earned.
-                "slTriggerPx": str(self.effective_stop(e)), "slOrdPx": "-1", "slTriggerPxType": "mark",
+                "slTriggerPx": e["plan"]["stop_price"], "slOrdPx": "-1", "slTriggerPxType": "mark",
                 "reduceOnly": "true", "algoClOrdId": e["stop_id"]}
         self.store.event("stop_intent", body)
         try:
@@ -761,12 +597,6 @@ class Engine:
             if not e.get("pending_close"):
                 self._close(e, size, "unprotected")
             return e
-        # Profit ratchet: raise the stop once the trade has earned it. Runs only
-        # after protection is verified, so a tightening cancel+replace can never be
-        # the reason a position is uncovered. Exit decisions below use the raised
-        # level, otherwise a ratcheted position would retrace to the original stop
-        # and exit there - the ladder's whole point being that it would not.
-        self.ratchet_raise(e, size)
         # Quote errors must not block time stops or the kill switch.
         held = time.time()-e["entry_at"]
         halt = self.store.get("runtime", "halt")
@@ -800,7 +630,7 @@ class Engine:
         samples.append([time.time(), last])
         e["samples"] = samples
         self.save(e)
-        if emergency or sign*(dec(price)-dec(self.effective_stop(e))) <= 0:
+        if emergency or sign*(price-p["stop_loss"]) <= 0:
             self._close(e, size, "emergency" if emergency else "stop_loss")
         elif sign*(price-p["tp2"]) >= 0:
             self._close(e, size, "tp2")

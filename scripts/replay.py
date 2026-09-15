@@ -38,8 +38,8 @@ def _simulation_config(config=None):
     return {"taker_fee_pct": .0006, "funding_reserve_pct": .002,
             "slippage_pct": .002, "reduce_at_hours": 24,
             "close_at_hours": 48, "emergency_move_pct": .03,
-            # Profit ratchet thresholds: the arithmetic itself lives in ratchet.py
-            # so this measurement and the live executor cannot drift apart.
+            # Profit ratchet thresholds: the arithmetic lives in ratchet.py so the
+            # rig has exactly one implementation of it.
             # `profit_ratchet` OFF by default keeps every existing challenger and
             # evidence path byte-identical until a configuration enables it.
             "profit_ratchet": False,
@@ -49,8 +49,8 @@ def _simulation_config(config=None):
 def _ratchet_stop(candidate, state, config):
     """Where the stop would sit after applying the shared ladder to a stored peak.
 
-    The arithmetic is delegated to `ratchet.py` (the same module the executor
-    uses), and this function only adds the once-per-tick monotonicity bookkeeping.
+    The arithmetic is delegated to `ratchet.py` (the shared module), and this
+    function only adds the once-per-tick monotonicity bookkeeping.
     The caller must have folded only PRIOR observations into `state["peak"]`; see
     the module docstring for why that is what keeps the measurement honest.
     """

@@ -244,22 +244,30 @@ protocol file will happily write its final push in English otherwise.
     evidence and the age, and it is a technical rejection, so it does not itself become a
     `symbol_direction_cooldown` source. Set the key to 0 to disable the rule.
 
-16. Profit ratchet: shipped dark, and the measurement is why. The five settled trades gave back
-    an excursion of >=0.8R in four cases and never reached half of TP1, so a ladder that locks
-    breakeven at 0.8R and 0.6R of profit at 1.5R was implemented deterministically in
-    `ratchet.py`, wired into `executor.py` behind `profit_ratchet` (absent = off), and replayed
-    against the sealed snapshots. Old and new implementations were driven over the current
-    snapshots and agreed to +0.0000R, so the refactor is faithful; the result is nonetheless
-    **not** shippable: on 3281 snapshots the ladder makes mean R *worse* (-0.422 vs -0.407) and
-    cuts the profit factor from 0.246 to 0.157. The earlier, more favorable reading (-0.470 vs
-    -0.538) came from 32 fewer snapshots - adding roughly 1% more data flipped the sign, and the
-    alternative 1.2/2.0 thresholds flipped it too. A rule whose measured benefit changes sign on
-    1% more data is not evidence of an edge, and the population itself has none (mean R -0.407,
-    PF 0.246), so nothing can be extrapolated from it. The code stays off by default rather than
-    being deleted, because the transferable lesson is the plumbing, not the ladder: the executor
-    had **no** stop-management primitive at all, and raising one is a cancel plus a replace
-    (okx.py has no amend), which is a naked-window hazard that had to be solved whether or not
-    the ladder is ever enabled.
+16. A protective stop ladder sells the tail that pays (measured, then reverted). Four of the five
+    settled trades gave back an excursion of >=0.8R and never reached half of TP1, so a ladder
+    locking breakeven at 0.8R and 0.6R of profit at 1.5R was implemented in `ratchet.py`, wired
+    into `executor.py`, and measured against the sealed snapshots. It made expectancy *worse*
+    (mean R -0.422 vs -0.407; profit factor 0.157 vs 0.246), which on its own is a weak argument
+    because a risk rule is not bought with expectancy. So the claim it actually rests on was
+    measured too: dispersion genuinely fell (stddev 0.812 vs 0.875) and the loss tail genuinely
+    shrank (bottom decile +5.3R), **but the payoff tail lost 34R - 16% of the top decile - and the
+    cumulative-R drawdown got deeper, not shallower (+3%)**. That removes the last reason to keep
+    it: it did not even buy risk reduction in exchange for the expectancy it spent. The mechanism
+    is structural, not a tuning failure. This book wins ~27% of trades against TP1 targets of
+    3.8-6.5R, so it is paid by the right tail; any exit that tightens early clips exactly those
+    trades. Weigh this against every future "protect the profit" idea before implementing it.
+    A rule that flips sign on ~1% more data agrees: the earlier reading of the same ladder was
+    favourable (-0.470 vs -0.538) on 32 fewer snapshots. The executor integration was therefore
+    reverted - an amendment path nothing enables is dead code, and "the executor can now move a
+    stop" is a precondition for a future rule, not a benefit of its own. What remains is the
+    measurement rig (`ratchet.py` + the ladder in `replay.py`, off by default) and the config
+    guards, so a future exit rule can be priced against this result instead of implemented on
+    faith. Note for whoever revives it: moving a stop is a cancel plus a replace (`okx.py` has no
+    amend), so the replacement must be **placed and verified before** the old stop is cancelled -
+    the reverse order leaves a window with no stop at all - and any ownership check must accept
+    every id the execution has ever held, or a failed cancel reads as a foreign algo and trips the
+    orphan halt.
 
 17. Lessons (advisory, never live): a closed trade should not be forgotten the moment it
     settles, but an agent must not decide what becomes operational memory either. Run

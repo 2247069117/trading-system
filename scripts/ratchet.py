@@ -1,28 +1,29 @@
-"""Deterministic profit ratchet: the single source of truth for both layers.
+"""Deterministic profit ratchet: a measurement rig for exit rules.
 
-The same arithmetic runs in two places and must never diverge, or the replay
-evidence would describe a rule the executor does not actually apply:
-
-- `replay.py` measures it offline against sealed snapshots.
-- `executor.py` applies it to a live position.
+This is the ladder arithmetic as pure functions. It is **not** wired into the
+executor: it was implemented there, measured against the sealed snapshots, and
+reverted, because on this book a tightening stop sells the payoff tail that pays
+(README_HERMES.md item 16). What remains is the offline rig — `replay.py` measures
+rules built on it without touching live state — so the module is kept honest about
+being a measurement tool rather than describing a live behaviour.
 
 Design rules, all deliberate:
 
-1. **Off by default.** `profit_ratchet: false` leaves every existing path
-   byte-identical. Promotion is an explicit operator decision after the numbers.
-2. **Monotone toward profit only.** A long's stop only ever moves up. No input,
-   including a corrupted stored peak, can widen the risk the plan accepted. The
-   risk gate sized the position from `stop_loss`; loosening it after the fact
-   would silently break the sizing contract.
-3. **No intra-bar path is invented.** Stages are derived from a peak that the
-   caller updates from observations it has already seen, never from the same
-   observation that triggers the move. In replay a 1h candle exposes only
-   high/low/close, so claiming a bar that peaked and collapsed inside itself was
-   protected would be fabrication; the caller passing a prior-bar peak is what
-   makes the measured benefit real.
-4. **Vendor-neutral key names.** `breakeven_r`/`lock_r`/`lock_profit_r`/
-   `buffer_pct` are the canonical names; `ratchet_*` aliases exist only so an
-   existing deployment's config keeps working.
+1. **One implementation.** Anything that measures an exit rule offline and
+   anything that might later apply one live must import this module rather than
+   restating the arithmetic, or the evidence describes a rule that does not ship.
+2. **Off by default.** `profit_ratchet: false` leaves every existing path
+   byte-identical, so adding the capability cannot shift existing evidence.
+3. **Monotone toward profit only.** A long's stop only ever moves up. The risk gate
+   sizes a position from its `stop_loss`, so loosening it after the fact would
+   silently break the sizing contract: `effective_stop()` refuses a ladder level
+   that protects less than the plan stop.
+4. **No intra-bar path is invented.** Stages derive from a peak the caller updates
+   from observations it has already seen, never from the same observation that
+   triggers the move. A 1h candle exposes only high/low/close, so scoring a bar that
+   peaked and collapsed inside itself as protected would be fabrication.
+5. **Vendor-neutral key names.** `breakeven_r`/`lock_r`/`lock_profit_r`/`buffer_pct`
+   are canonical; `ratchet_*` aliases exist only so an existing config keeps working.
 """
 from __future__ import annotations
 
