@@ -34,7 +34,22 @@ class PromptProtocolTests(unittest.TestCase):
         prompt = (self.scripts / "proposer_prompt.md").read_text(encoding="utf-8")
         self.assertIn("disabled_conditions", prompt)
         self.assertIn("condition_disabled_by_regime", prompt)
-        self.assertIn("never inflate `risk_pct`", prompt)
+        self.assertIn("do not inflate risk_pct", prompt)
+
+    def test_proposer_is_told_the_real_risk_ceiling(self):
+        # The prompt must state the ceiling the gate actually enforces. It previously
+        # described the regime multiplier as sizing the position down and told the
+        # Proposer a proposal at the strength cap was fine - while the gate shrinks the
+        # allowance itself, so 18 proposals that were legal against the cap were refused
+        # as `risk_budget_exceeded`, the largest single gate error at 34% of all
+        # proposals. A prompt carrying a different formula than the gate is a silent
+        # throughput leak, so pin the formula, not a paraphrase.
+        prompt = (self.scripts / "proposer_prompt.md").read_text(encoding="utf-8")
+        self.assertIn("min(max_risk_pct", prompt)
+        self.assertIn("risk_multiplier", prompt)
+        self.assertIn("risk_budget_exceeded", prompt)
+        for cap in ("0.005", "0.003", "0.0015"):
+            self.assertIn(cap, prompt, "the per-strength cap %s is missing" % cap)
 
     def test_grid_strategist_prompt_lists_the_contract(self):
         prompt = (self.scripts / "grid_strategist_prompt.md").read_text(encoding="utf-8")
