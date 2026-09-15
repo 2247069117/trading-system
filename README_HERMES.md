@@ -307,7 +307,15 @@ protocol file will happily write its final push in English otherwise.
     That last figure matters because friction in R is exactly `round_trip_fraction /
     stop_distance_pct` - size follows a fixed risk budget, so a tighter stop buys a bigger
     position and pays proportionally more friction (measured: 0.243R at a 0.412% stop, 0.071R at
-    1.705%). Tightening a stop is a friction multiplier, not a risk reducer.
+    1.705%). Tightening a stop is a friction multiplier, not a risk reducer. `evaluate()` therefore
+    enforces the identity directly: a stop closer to entry than `estimated_cost_fraction /
+    max_friction_r` is refused with `sl_too_tight`, and the floor is derived rather than
+    hard-coded so a recalibration moves it (`max_friction_r` defaults to 0.10R, giving 1.80%).
+    The reason this needs its own gate rather than trust in the R:R test: a tight stop *inflates*
+    apparent R:R, because the reward is measured in the same shrunken R. The real 0.412% stop
+    scored rr 8.17 and still lost money on friction alone, so `rr_too_low` would never have
+    caught it. `proposer_prompt.md` discloses the floor so the Proposer self-filters instead of
+    earning quarantined rounds; that is why this rode with a `strategy_version` bump.
 
 18. Lessons (advisory, never live): a closed trade should not be forgotten the moment it
     settles, but an agent must not decide what becomes operational memory either. Run

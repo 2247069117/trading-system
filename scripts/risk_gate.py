@@ -91,6 +91,16 @@ def evaluate(proposal, current_price=None, config=None, snapshot=None, now=None,
     if proposal["signal_strength"] == "weak" and not config["allow_weak_signals"]:
         errors.append("weak_signals_disabled")
     cost = estimated_cost_fraction(config)
+    # Friction is a fraction of R, not of notional: position size follows a fixed risk
+    # budget, so a stop close to entry buys a LARGER position and pays proportionally
+    # more of R in costs - friction_R = cost_fraction / stop_distance_pct. Measured on
+    # settled trades, a 0.412% stop paid 0.243R while a 1.705% stop paid 0.071R, so a
+    # tight stop is a friction multiplier rather than a risk reducer. The floor is
+    # derived from the configured cost model, not hard-coded, so recalibrating costs
+    # moves it automatically.
+    friction_budget = config.get("max_friction_r", 0.10)
+    if friction_budget > 0 and entry > 0 and abs(entry - sl) / entry < cost / friction_budget:
+        errors.append("sl_too_tight")
     # Current price is only a freshness check; R:R uses the immutable proposal entry.
     rr = calculate_rr(proposal, None, cost)
     if rr < {"strong": 2, "medium": 2.5, "weak": 3}[proposal["signal_strength"]]:

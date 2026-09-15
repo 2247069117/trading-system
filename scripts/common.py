@@ -191,7 +191,7 @@ def validate_config(config):
     if config["version"] != 2 or config["mode"] not in ("demo", "live"):
         raise ValueError("version 2 config and explicit demo/live mode required")
     for key in ("max_risk_pct", "max_margin_pct", "max_notional_pct", "daily_drawdown_pct",
-                "max_spread_pct", "slippage_pct", "taker_fee_pct"):
+                "max_spread_pct", "slippage_pct", "taker_fee_pct", "max_friction_r"):
         value = config[key]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 < value <= 1:
             raise ValueError("invalid config: " + key)

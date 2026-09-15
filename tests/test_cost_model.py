@@ -10,13 +10,14 @@ floor. These tests pin the separation and the boundary it controls.
 """
 import os
 import sys
+import time
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
 sys.path.insert(0, str(Path(__file__).parent))
 from common import validate_config
-from risk_gate import estimated_cost_fraction, estimated_trade_cost
+from risk_gate import estimated_cost_fraction, estimated_trade_cost, evaluate
 from schema import calculate_rr
 from support import base_config, clear_env, restore_env
 
@@ -140,6 +141,85 @@ class CostInRTests(unittest.TestCase):
         # Actionable rule surfaced by cost_report.py.
         fraction, budget_r = 0.0018, 0.10
         self.assertAlmostEqual(fraction / budget_r, 0.018)
+
+
+class FrictionCeilingTests(unittest.TestCase):
+    """The gate that stops a tight stop from being a friction multiplier.
+
+    Measured on settled trades, a 0.412% stop paid 0.243R in costs while a 1.705% stop
+    paid 0.071R, because size follows the risk budget. The ceiling is derived from the
+    cost model, so recalibrating costs moves the floor instead of leaving a stale
+    hard-coded number behind.
+    """
+
+    def setUp(self):
+        self.saved = clear_env()
+        self.addCleanup(restore_env, self.saved)
+        os.environ["TRADING_MODE"] = "demo"
+        self.config = base_config(**CALIBRATED)
+
+    def proposal(self, stop_distance, strength="strong"):
+        """`stop_distance` is a FRACTION of entry, built the same way the gate tests it.
+
+        Working in percent and converting on both sides makes the exact-floor case
+        hinge on float rounding rather than on the rule.
+        """
+        entry = 100.0
+        stop = entry * (1 - stop_distance)
+        return {"schema_version": 2, "proposal_id": "a" * 32, "snapshot_id": "b" * 32,
+                "condition": "A", "symbol": "BTC-USDT-SWAP", "direction": "long",
+                "entry_price": entry, "stop_loss": stop, "tp1": entry * 1.15,
+                "tp2": entry * 1.25, "leverage": 1, "risk_pct": 0.001,
+                "signal_strength": strength, "supporting_evidence": ["x"],
+                "counter_evidence": ["y"],
+                "created_at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())}
+
+    def errors_for(self, stop_distance, config=None):
+        return evaluate(self.proposal(stop_distance), 100.0,
+                        config if config is not None else self.config)["errors"]
+
+    def floor(self, config=None):
+        config = config if config is not None else self.config
+        return estimated_cost_fraction(config) / config["max_friction_r"]
+
+    def test_a_stop_tighter_than_the_floor_is_refused(self):
+        # 0.412% is the real stop that paid 0.243R of friction on a live trade.
+        self.assertIn("sl_too_tight", self.errors_for(0.00412))
+
+    def test_a_stop_just_under_the_floor_is_refused(self):
+        self.assertIn("sl_too_tight", self.errors_for(self.floor() * 0.999))
+
+    def test_a_stop_at_or_above_the_floor_passes(self):
+        # The gate compares with a strict `<`, and a stop placed exactly at the floor
+        # lands a few ulps below it (0.01799999999999997088 vs 0.01799999999999999864),
+        # so "at the floor" is a float knife-edge rather than a meaningful case. Assert
+        # the rule with a margin instead of pretending exact equality is expressible.
+        self.assertNotIn("sl_too_tight", self.errors_for(self.floor() * 1.001))
+
+    def test_a_wide_stop_passes(self):
+        self.assertNotIn("sl_too_tight", self.errors_for(0.02))
+
+    def test_the_floor_follows_the_cost_model(self):
+        # A pricier venue must demand a wider stop for the same budget.
+        dear = dict(self.config, expected_slippage_pct=0.0025)
+        self.assertGreater(self.floor(dear), self.floor())
+        self.assertIn("sl_too_tight", self.errors_for(self.floor(), dear))
+
+    def test_a_tighter_budget_raises_the_floor(self):
+        strict = dict(self.config, max_friction_r=0.05)
+        self.assertNotIn("sl_too_tight", self.errors_for(0.02))
+        self.assertIn("sl_too_tight", self.errors_for(0.02, strict))
+
+    def test_a_zero_budget_disables_the_ceiling(self):
+        self.assertNotIn("sl_too_tight",
+                         self.errors_for(0.001, dict(self.config, max_friction_r=0)))
+
+    def test_the_ceiling_can_reject_while_the_ratio_looks_excellent(self):
+        # The point of the rule: a tight stop inflates apparent R:R, because the reward
+        # is measured in the same shrunken R. 0.412% scored rr 8.17 and still lost money.
+        gate = evaluate(self.proposal(0.00412), 100.0, self.config)
+        self.assertGreater(gate["calculated_rr"], 2.0)
+        self.assertFalse(gate["ok"])
 
 
 if __name__ == "__main__":

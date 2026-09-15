@@ -1,7 +1,7 @@
 {
   "version": 2,
   "strategy_id": "baseline",
-  "strategy_version": "baseline-8",
+  "strategy_version": "baseline-9",
   "feature_version": "market-2",
   "mode": "live",
   "symbols": [
@@ -45,5 +45,6 @@
   "challenger_min_samples": 50,
   "challenger_min_profit_factor": 1.2,
   "challenger_max_drawdown_ratio": 0.5,
-  "canary_max_open_positions": 1
+  "canary_max_open_positions": 1,
+  "max_friction_r": 0.1
 }

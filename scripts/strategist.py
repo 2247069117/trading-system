@@ -44,6 +44,7 @@ TUNABLE = {
     "slippage_pct": ("number", 0.0001, 0.01),
     "expected_slippage_pct": ("number", 0.0, 0.01),
     "expected_funding_pct": ("number", 0.0, 0.01),
+    "max_friction_r": ("number", 0.01, 1.0),
     "challenger_min_samples": ("int", 1, 1000),
     "challenger_min_profit_factor": ("number", 0.5, 10.0),
     "challenger_max_drawdown_ratio": ("number", 0.05, 1.0),
