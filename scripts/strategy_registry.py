@@ -9,7 +9,7 @@ from pathlib import Path
 from common import ROOT, Store, canonical, digest, load_config, save_json, utcnow
 
 STATUSES = {"shadow", "canary", "active", "retired"}
-EVIDENCE_MODEL_VERSION = "execution-model-3"
+EVIDENCE_MODEL_VERSION = "execution-model-4"  # 4: replay window follows policy holding period
 # The immutable identity of a strategy version. registered_at is metadata only.
 IDENTITY_FIELDS = ("schema_version", "strategy_id", "version", "prompt_hash",
                    "feature_version", "policy_hash")

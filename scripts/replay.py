@@ -13,6 +13,27 @@ from risk_gate import estimated_trade_cost
 from strategy_registry import EVIDENCE_MODEL_VERSION, strategy_identity, strategy_key
 
 
+SNAPSHOT_SECONDS = 900  # the observed scan cadence: one snapshot per 15 minutes
+
+
+def policy_horizon(config):
+    """How many snapshots a trade must be allowed to live, derived from policy.
+
+    `horizon=16` was hardcoded, and at the 900s scan cadence that is 4.0 HOURS, while the
+    policy holds for `close_at_hours=48` and the five settled live trades really ran 0.3h
+    to 48.0h (median ~17h). So the rig closed most trades on a truncation the live system
+    never applies, and reported the truncation as the strategy's outcome: at 16 points 79%
+    of exits were `horizon`, gross +0.0162R; at the policy horizon only 22% are `horizon`
+    and gross is -0.1725R. The truncation was FLATTERING the strategy, which means every
+    replay-derived verdict about edge was a verdict about a 4-hour strategy.
+
+    Derived rather than written down, so a change to `close_at_hours` moves the window with
+    it. One extra point of slack so the final bar can still register the time close.
+    """
+    hours = float(config.get("close_at_hours", 48))
+    return max(2, int(math.ceil(hours * 3600 / SNAPSHOT_SECONDS)) + 2)
+
+
 def _candidate(snapshot, direction, condition, strategy_id, strategy_version,
                feature_version, strategy_hash):
     evidence = signal(snapshot, direction, condition)
@@ -200,9 +221,11 @@ def _simulate(candidate, future, config=None):
 
 
 def replay(store, strategy_id="baseline", strategy_version="challenger-1",
-           feature_version="market-2", horizon=16, config=None):
+           feature_version="market-2", horizon=None, config=None):
     if config is None:
         raise ValueError("replay requires the registered strategy policy configuration")
+    if horizon is None:
+        horizon = policy_horizon(config)
     strategy = store.get("strategy", strategy_key(strategy_id, strategy_version))
     if not strategy:
         raise ValueError("replay strategy version is not registered")
@@ -246,11 +269,13 @@ if __name__ == "__main__":
     parser.add_argument("--strategy-id", default="baseline")
     parser.add_argument("--strategy-version", default="challenger-1")
     parser.add_argument("--feature-version", default="market-2")
-    parser.add_argument("--horizon", type=int, default=16)
+    parser.add_argument("--horizon", type=int, default=None,
+                        help="lookahead in snapshots; default derives from "
+                             "policy close_at_hours")
     parser.add_argument("--output", default=str(ROOT / "state" / "analytics" / "replay-latest.json"))
     args = parser.parse_args()
-    if args.horizon < 1 or args.horizon > 168:
-        raise SystemExit("horizon must be between 1 and 168")
+    if args.horizon is not None and not 1 <= args.horizon <= 672:
+        raise SystemExit("horizon must be between 1 and 672 snapshots")
     store = Store(ROOT)
     try:
         results = replay(store, args.strategy_id, args.strategy_version, args.feature_version,
