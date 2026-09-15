@@ -28,8 +28,8 @@ from support import clear_env, restore_env
 from lessons import (MAX_TTL_DAYS, MIN_SAMPLE_SIZE, MIN_TTL_DAYS, MemoryConflictError,
                      MemoryCorruptError, active_lessons, admit, audit_lesson,
                      audit_rule_counts, context, ensure_baseline, evidence_catalog,
-                     is_expired, load_lessons, load_refusals, peek, render, retire,
-                     rollback_to_baseline, snapshot, wake)
+                     is_expired, listing as lesson_listing, load_lessons, load_refusals,
+                     peek, render, retire, rollback_to_baseline, snapshot, wake)
 
 
 class LessonShieldTests(unittest.TestCase):
@@ -393,6 +393,22 @@ class LessonShieldTests(unittest.TestCase):
         before = snapshot(self.store)["version"]
         self.admitted_lesson()
         self.assertNotEqual(before, snapshot(self.store)["version"])
+
+    def test_list_reports_the_effective_status_not_the_record_state(self):
+        """An operator view must not call a retired lesson `active`.
+
+        Retiring keeps the lesson text for audit, so the record's own `state` stays
+        `active`; only `lesson_status` says it is no longer injected. A view that
+        printed the record state contradicted the injection reality.
+        """
+        record = self.admitted_lesson()
+        self.assertEqual(record["state"], "active")
+        self.assertEqual(lesson_listing(self.store)["lessons"][0]["status"], "active")
+        self.assertTrue(lesson_listing(self.store)["lessons"][0]["injected"])
+        retire(self.store, record["lesson_id"])
+        listed = lesson_listing(self.store)["lessons"][0]
+        self.assertEqual(listed["status"], "retired")
+        self.assertFalse(listed["injected"])
 
     def test_rendering_is_bounded_and_carries_the_sample_size(self):
         ids = self.seed_evidence()

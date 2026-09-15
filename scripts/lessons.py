@@ -573,6 +573,36 @@ def wake(store, config=None, now=None, force=False):
     return {"wake": True, "reason": "new settled evidence", "context": context(store, config)}
 
 
+def listing(store):
+    """The operator view of the book: effective status and injection state.
+
+    Retiring keeps a lesson's text for audit, so the record's own `state` stays
+    `active`; only `lesson_status` says it is no longer injected. Reporting the
+    record state would call a retired lesson `active` and contradict what the
+    proposer actually receives.
+    """
+    view = snapshot(store)
+    injected = {lesson["lesson_id"] for lesson in active_lessons(store)}
+    return {"version": view["version"],
+            "lessons": [{"lesson_id": lesson["lesson_id"],
+                         "status": status_of(store, lesson["lesson_id"], view["statuses"]),
+                         "injected": lesson["lesson_id"] in injected,
+                         "expired": is_expired(lesson),
+                         "category": lesson.get("category"),
+                         "rule_text": lesson.get("rule_text"),
+                         "sample_size": lesson.get("sample_size"),
+                         "ttl_days": lesson.get("ttl_days"),
+                         "is_baseline": lesson.get("is_baseline"),
+                         "created_at": lesson.get("created_at"),
+                         "shield_status": lesson.get("shield_status")}
+                        for lesson in view["lessons"]],
+            "refusals": [{key: record.get(key) for key in
+                          ("lesson_id", "refusal", "detail", "rule_text")}
+                         for record in load_refusals(store)],
+            "active": len(injected),
+            "rendered": render(active_lessons(store))}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["wake", "peek", "ingest", "list", "status",
@@ -595,16 +625,7 @@ def main():
             ensure_baseline(store)
             value = admit(store, read_json(args.argument), source=args.source or args.argument)
         elif args.command == "list":
-            value = {"version": snapshot(store)["version"],
-                     "lessons": [{k: lesson.get(k) for k in
-                                  ("lesson_id", "state", "category", "rule_text", "sample_size",
-                                   "ttl_days", "is_baseline", "created_at", "shield_status")}
-                                 for lesson in load_lessons(store)],
-                     "refusals": [{k: record.get(k) for k in
-                                   ("lesson_id", "refusal", "detail", "rule_text")}
-                                  for record in load_refusals(store)],
-                     "active": len(active_lessons(store)),
-                     "rendered": render(active_lessons(store))}
+            value = listing(store)
         elif args.command == "status":
             view = snapshot(store)
             value = {"version": view["version"],
