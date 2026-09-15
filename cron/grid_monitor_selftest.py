@@ -156,6 +156,109 @@ gm.grid_status = no_pending
 rc, out = run()
 check("S9 mid-episode grid loss fires", "震荡回归" in out, repr(out[:160]))
 
+class FakeProc:
+    def __init__(self, stdout, returncode=0):
+        self.stdout = stdout
+        self.returncode = returncode
+
+
+def fake_open(action="opened", reason=None):
+    if action == "opened":
+        payload = {"action": "opened", "record": {"algo_id": "a1", "plan": {"body": {
+            "instId": "BTC-USDT", "minPx": "70894.9", "maxPx": "83224.5",
+            "gridNum": "20", "slTriggerPx": "69477.0"}}}}
+    else:
+        payload = {"action": action, "reason": reason or "v2 circuit breaker is set"}
+    return FakeProc(json.dumps(payload))
+
+
+# ---------------------------------------------------------------------------
+# rev4 auto-reopen. POLICY above deliberately has no `auto_reopen` key, so S1-S9
+# lock the fail-closed default: without the switch the old reminder path runs.
+# ---------------------------------------------------------------------------
+AUTO = {**POLICY, "auto_reopen": True}
+write_policy(AUTO)
+calls = []
+gm.run_grid = lambda argv, timeout=90: (calls.append(list(argv)), fake_open())[1]
+
+# R1: regime flips into choppy with no grid -> reopens, marks state, no reminder
+reset_state(); clear_objects(); calls.clear()
+set_regime("trending"); run()
+set_regime("choppy"); rc, out = run()
+st = json.loads(gm.STATE_FILE.read_text())
+check("R1 auto-reopens on entry into open regime",
+      "网格已自动重开" in out and len(calls) == 1 and calls[0][:2] == ["open", "--confirm"],
+      repr(out[:160]))
+check("R1 marks episode so it cannot retry", st.get("reopened_episode") is True)
+check("R1 suppresses the fallback reminder", "震荡回归，但网格没在跑" not in out)
+
+# R2: same episode, next tick -> no second attempt (no API hammering)
+calls.clear()
+rc, out = run()
+check("R2 no retry within the same episode", out == "" and calls == [], repr(out[:120]))
+
+# R3: switch off -> falls back to the reminder, never opens
+write_policy(POLICY)
+reset_state(); clear_objects(); calls.clear()
+set_regime("trending"); run()
+set_regime("choppy"); rc, out = run()
+check("R3 without switch it only reminds", "震荡回归" in out and calls == [], repr(out[:140]))
+write_policy(AUTO)
+
+# R4: whipsaw - grid ended inside the damping window -> no reopen, remind instead
+reset_state(); clear_objects(); calls.clear()
+put("grid", "g1", {"state": "closed", "algo_id": "old",
+                   "closed_at": (dt.datetime.now(dt.timezone.utc)
+                                 - dt.timedelta(minutes=10)).isoformat()})
+set_regime("trending"); run()
+set_regime("choppy"); rc, out = run()
+check("R4 whipsaw gap blocks reopen", calls == [] and "震荡回归" in out, repr(out[:140]))
+
+# R5: gate refuses -> reported once, never retried this episode
+reset_state(); clear_objects(); calls.clear()
+gm.run_grid = lambda argv, timeout=90: (calls.append(list(argv)),
+                                        fake_open("hold", "v2 circuit breaker is set"))[1]
+set_regime("trending"); run()
+set_regime("choppy"); rc, out = run()
+check("R5 refusal is reported", "自动开网格被拒" in out, repr(out[:160]))
+calls.clear(); rc, out = run()
+check("R5 refusal is not retried", out == "" and calls == [], repr(out[:120]))
+gm.run_grid = lambda argv, timeout=90: (calls.append(list(argv)), fake_open())[1]
+
+# R6: a grid is already running -> neither reopen nor reminder
+reset_state(); clear_objects(); calls.clear()
+gm.grid_status = with_pending
+set_regime("choppy"); rc, out = run()
+check("R6 running grid -> no reopen", calls == [] and "震荡回归" not in out, repr(out[:120]))
+gm.grid_status = no_pending
+
+# R7: v2 owns the slot -> silent, no pointless refusal notice
+reset_state(); clear_objects(); calls.clear()
+put("execution", "e1", {"state": "open"})
+set_regime("trending"); run()
+set_regime("choppy"); rc, out = run()
+check("R7 v2 active -> silent, no exchange call", out == "" and calls == [], repr(out[:140]))
+clear_objects()
+
+# R8: policy disabled -> silent even with the switch on
+reset_state(); clear_objects(); calls.clear()
+write_policy({**AUTO, "enabled": False})
+set_regime("choppy"); rc, out = run()
+check("R8 disabled policy -> silent", out == "" and calls == [], repr(out[:120]))
+write_policy(AUTO)
+
+# R9: coverage confirmed re-arms the episode, so losing it again mid-episode is
+#     still handled (this is the silent-gap hole rev4 exists to close)
+reset_state(); clear_objects(); calls.clear()
+set_regime("choppy"); rc, out = run()
+check("R9a reopens with no coverage", "网格已自动重开" in out and len(calls) == 1, repr(out[:120]))
+gm.grid_status = with_pending; run()          # a grid is now running
+gm.grid_status = no_pending
+calls.clear()
+rc, out = run()                                # same regime, coverage lost again
+check("R9b re-armed: handles the second gap in one episode",
+      "网格已自动重开" in out and len(calls) == 1, repr(out[:120]))
+
 print()
 fails = [r for r in results if not r[1]]
 print("TOTAL: %d  PASS: %d  FAIL: %d" % (len(results), len(results) - len(fails), len(fails)))

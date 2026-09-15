@@ -186,6 +186,20 @@ protocol file will happily write its final push in English otherwise.
     regime label is in `state/grid.json` `close_regimes`, run `grid.py stop --confirm` as a
     protective action.
 
+    Grid coverage also has to come back on its own. A monitor that only ever stops leaves the
+    book uncovered until a human notices: that happened for 23h on 2026-09-10/11 and again for
+    10.5h on 2026-09-15, both times while the Proposer was correctly silent on a `choppy`
+    regime — so nothing at all was trading. `auto_reopen: true` in `state/grid.json` (absent =
+    off, fail-closed) makes the monitor reopen on the transition *into* an open regime, damped
+    by one hour since the last grid ended. It deliberately does not mean "reopen whenever
+    nothing is running": a manual stop during `choppy` is not fought, and a grid that died on
+    its own stop mid-`choppy` is not immediately re-entered into the move that just stopped it
+    out. The monitor decides only *when* to ask — every hard gate stays in `grid.py`'s own open
+    gate (fresh regime, v2 flat, circuit breaker, equity, spread), so a relaxed monitor can
+    never loosen a safety check. Confirming coverage re-arms the episode, because a reminder
+    consumed early in a long `choppy` stretch would otherwise silence the next loss of coverage
+    for the rest of that episode.
+
 14. Reconcile the book against the exchange: `python scripts/ledger.py` compares the account's
     own bills (trade PnL + fees + funding) with the settled `trade_result` rows and prints a
     report; run it hourly from a no-agent cron so any output is an incident. This check is not

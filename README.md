@@ -74,7 +74,9 @@ Policy lives in the tracked `state/grid.json` and ships **disabled**. A real ord
 
 An unknown write result is never retried: the record is marked `unknown`, a `grid_write_unknown` alert is emitted and `sync` reconciles by client ID. A grid failure never sets the v2 circuit breaker, and the regime gate never opens a grid outside the configured `open_regimes`.
 
-Stopping can be automatic: when the regime record turns into `close_regimes` and stays fresh, a scheduling monitor may run `grid.py stop --confirm` as a protective action (same philosophy as the deterministic v2 emergency close) and report the outcome. Opening a new grid stays operator-gated (`--confirm` + `TRADING_GRID_ENABLE_LIVE=YES` + a fresh `choppy` regime).
+Stopping can be automatic: when the regime record turns into `close_regimes` and stays fresh, a scheduling monitor may run `grid.py stop --confirm` as a protective action (same philosophy as the deterministic v2 emergency close) and report the outcome.
+
+Reopening can be automatic too, and has to be, or a stopped grid stays stopped until a human notices (observed: 23h uncovered on 2026-09-10/11, 10.5h on 2026-09-15 — both stretches passed with the Proposer correctly silent on `choppy`, so nothing was trading at all). With `auto_reopen: true` in `state/grid.json` (absent = off, fail-closed) the monitor reopens on the transition *into* an `open_regimes` label, damped by one hour since the last grid ended. This is not "reopen whenever nothing is running": a manual stop during `choppy` is not fought, and a grid that died on its own stop mid-`choppy` is not re-entered into the move that stopped it out. A monitor may choose *when* to ask and never *whether* it is allowed — every gate above is still evaluated by `grid.py` itself, so relaxing the monitor cannot loosen a safety check. With the switch absent, opening stays operator-gated (`--confirm` + `TRADING_GRID_ENABLE_LIVE=YES` + a fresh `choppy` regime).
 
 ## Advisory strategist layers
 
