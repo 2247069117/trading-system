@@ -63,8 +63,33 @@ def summarize(store):
             "fill_backed_trades": len(results) - estimated_total,
             "shadow_trades": len(shadow_results), "shadow_groups": shadow_rows,
             "learning_candidates": candidates,
+            "lessons": lessons_block(store),
             "policy_change_required": True,
             "disclaimer": "Advisory report only; no live policy, prompt, risk limit or symbol allow-list is changed."}
+
+
+def lessons_block(store):
+    """Admitted lessons, injected as advisory context (issue #28).
+
+    The proposer already reads this report as context it may not treat as
+    permission to trade, so lessons reach the model through the existing channel
+    and `proposer_prompt.md` is untouched — the strategy identity hash stays
+    valid. A damaged lesson store must not take the analytics report down, so a
+    read failure is reported as an error block rather than raised.
+    """
+    from lessons import MemoryCorruptError, active_lessons, is_expired, load_lessons, render
+    try:
+        values = active_lessons(store)
+        return {"status": "ok", "count": len(values),
+                "rendered": render(values),
+                "expired": [lesson["lesson_id"] for lesson in load_lessons(store)
+                            if is_expired(lesson)],
+                "advisory": True,
+                "note": "Lessons are context, never permission: they cannot change symbol "
+                        "selection, leverage, risk_pct, stop distance or policy."}
+    except MemoryCorruptError as exc:
+        return {"status": "error", "error": str(exc)[:300], "count": 0, "rendered": [],
+                "advisory": True}
 
 
 if __name__ == "__main__":

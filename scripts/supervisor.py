@@ -16,6 +16,7 @@ from okx import OKX
 from regime import assess
 from risk_gate import evaluate, instrument_valid
 from schema import PROPOSAL, VERDICT, validate
+from stop_cooldown import evaluate as stop_cooldown_gate
 from alert import emit
 from strategy_registry import identity_drift, register, strategy_key
 
@@ -278,6 +279,11 @@ class Supervisor:
                   "regime": gate.get("regime"), "submitted_at": time.time()}
         if self.engine.active() or self.store.get("runtime", "halt"):
             record.update(state="rejected", rejection="active_execution_or_halt")
+        # Deterministic, model-free re-entry block after a protective stop (issue #26).
+        stop_gate = stop_cooldown_gate(self.store, proposal, self.config)
+        if stop_gate.get("blocked"):
+            record.update(state="rejected", rejection="stop_out_cooldown",
+                          stop_out_cooldown=stop_gate)
         for previous in self.store.all("proposal"):
             if not self._cooldown_source(previous):
                 continue

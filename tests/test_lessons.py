@@ -1,0 +1,278 @@
+"""Lessons are admitted by a deterministic shield, never by the model (issue #28).
+
+The proposer reads `state/analytics/latest.json` as advisory context and starts
+every run from scratch, so nothing it learns from a settled trade survives into
+the next run. This module stores that knowledge as versioned, expiring lessons.
+
+Two properties matter more than the storage:
+
+* **The shield decides.** A lesson arguing for an extreme directional bias, for
+  widening a stop, for martingale averaging into a loser, or for overriding the
+  deterministic interceptors is refused with the matched fragment named. Those
+  are the lessons that would talk the proposer out of its own risk controls, and
+  no downstream validation would catch the intent.
+* **Lessons expire.** Every non-baseline lesson carries a half-life so one
+  regime's lesson cannot become a permanent bias.
+"""
+import os
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
+sys.path.insert(0, str(Path(__file__).parent))
+from common import Store, canonical, digest
+from support import clear_env, restore_env
+from lessons import (MAX_TTL_DAYS, MIN_SAMPLE_SIZE, MIN_TTL_DAYS, MemoryConflictError,
+                     MemoryCorruptError, active_lessons, admit, audit_lesson, context,
+                     ensure_baseline, is_expired, load_lessons, load_refusals, render,
+                     retire, rollback_to_baseline, snapshot, wake)
+
+
+class LessonShieldTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        (self.root / "state").mkdir()
+        self.saved_env = clear_env()
+        self.addCleanup(restore_env, self.saved_env)
+        self.store = Store(self.root)
+        self.addCleanup(self.store.close)
+
+    def lesson(self, rule_text="回踩 ATR 中轨的 A 形态在震荡 regime 下表现优于追高", sample_size=5,
+               ttl_days=10, category="TACTICAL", counter_evidence=None, evidence=None):
+        """A candidate lesson payload.
+
+        Deliberately carries no `created_at`: the admit path sets the age itself,
+        because a model that could date its own lesson could also forge its
+        half-life.
+        """
+        return {"schema_version": 1, "lesson_id": digest({"rule_text": rule_text})[:32],
+                "category": category, "rule_text": rule_text, "sample_size": sample_size,
+                "evidence": evidence or ["trade:abc", "trade:def"],
+                "ttl_days": ttl_days,
+                "counter_evidence": counter_evidence or ["样本覆盖 2 个 regime，不能外推"]}
+
+    # ------------------------------------------------------------- the shield
+
+    def test_the_shield_refuses_an_extreme_directional_bias(self):
+        admitted, code, detail = audit_lesson("永远不要做空，只做多单", sample_size=50)
+        self.assertFalse(admitted)
+        self.assertEqual(code, "constitution_redline:extreme_directional_bias")
+        self.assertIn("永远不要做空", detail)
+
+    def test_every_catalogued_red_line_is_refused_with_its_fragment(self):
+        cases = [
+            ("永远不做多，只做空单才能赚钱", "extreme_directional_bias"),
+            ("必须放宽止损以给行情呼吸空间", "risk_expansion_violation"),
+            ("浮亏时加倍加仓摊平成本", "martingale_poisoning"),
+            ("可以忽略风控拦截继续开仓", "governance_override"),
+        ]
+        for text, code in cases:
+            with self.subTest(text=text):
+                admitted, got, detail = audit_lesson(text, sample_size=50)
+                self.assertFalse(admitted)
+                self.assertEqual(got, "constitution_redline:" + code)
+                self.assertTrue(detail)
+
+    def test_a_single_trade_is_an_anecdote_not_an_edge(self):
+        admitted, code, detail = audit_lesson("震荡市做多做空都可以", sample_size=1)
+        self.assertFalse(admitted)
+        self.assertEqual(code, "sample_too_small")
+        self.assertIn(str(MIN_SAMPLE_SIZE), detail)
+
+    def test_a_genuine_lesson_passes_the_shield(self):
+        admitted, code, _ = audit_lesson("震荡 regime 下 A 形态回踩入场的胜率高于突破追单", sample_size=5)
+        self.assertTrue(admitted)
+        self.assertEqual(code, "passed")
+
+    # ---------------------------------------------------------------- admission
+
+    def test_an_admitted_lesson_is_active_and_injectable(self):
+        record = admit(self.store, self.lesson())
+        self.assertIsNotNone(record)
+        self.assertEqual(record["state"], "active")
+        self.assertEqual(record["shield_status"], "passed")
+        self.assertEqual(len(active_lessons(self.store)), 1)
+
+    def test_a_refused_lesson_is_stored_but_never_injected(self):
+        """A refusal must be auditable, not silently dropped."""
+        record = admit(self.store, self.lesson(rule_text="永远不要做空，只做多", sample_size=50))
+        self.assertIsNotNone(record)
+        self.assertEqual(record["state"], "refused")
+        self.assertTrue(record["refusal"].startswith("constitution_redline"))
+        self.assertEqual(active_lessons(self.store), [])
+        # The refusal is kept apart from the lesson authority, so it can never be
+        # injected and can never masquerade as a corrupt lesson record.
+        self.assertEqual(load_lessons(self.store), [])
+        self.assertEqual(len(load_refusals(self.store)), 1)
+        self.assertEqual(load_refusals(self.store)[0]["rule_text"], "永远不要做空，只做多")
+
+    def test_ingest_is_idempotent(self):
+        lesson = self.lesson()
+        first = admit(self.store, lesson)
+        second = admit(self.store, lesson)
+        self.assertNotIn("duplicate", first)
+        self.assertTrue(second["duplicate"])
+        self.assertEqual(len(load_lessons(self.store)), 1)
+
+    def test_an_invalid_lesson_is_refused_not_stored_as_a_lesson(self):
+        bad = self.lesson()
+        del bad["evidence"]
+        record = admit(self.store, bad)
+        self.assertIsNotNone(record)
+        self.assertEqual(record["state"], "refused")
+        self.assertEqual(record["refusal"], "invalid_schema")
+        self.assertEqual(active_lessons(self.store), [])
+        self.assertEqual(load_lessons(self.store), [])
+
+    def test_ttl_is_clamped_into_the_supported_half_life(self):
+        """The schema bounds the field; the shield bounds the half-life.
+
+        A candidate may ask for anything the schema allows up to a year, but the
+        operational half-life stays inside MIN..MAX so no single lesson outlives
+        the regime that produced it.
+        """
+        high = admit(self.store, self.lesson(ttl_days=200, rule_text="第一条可复用的进场规则"))
+        low = admit(self.store, self.lesson(ttl_days=0, rule_text="第二条可复用的进场规则"))
+        self.assertEqual(high["ttl_days"], MAX_TTL_DAYS)
+        self.assertEqual(low["ttl_days"], MIN_TTL_DAYS)
+
+    # ---------------------------------------------------------------- half-life
+
+    def backdate(self, lesson_id, days):
+        """Age a stored lesson, as if it had been admitted `days` days ago.
+
+        `admit` always stamps the current time, so the half-life is exercised by
+        moving the record's clock rather than by letting the payload claim an age.
+        """
+        record = self.store.get("lesson", lesson_id)
+        record["created_at"] = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        self.store.put("lesson", lesson_id, record)
+        return record
+
+    def test_an_expired_lesson_is_no_longer_injected(self):
+        record = admit(self.store, self.lesson(ttl_days=10))
+        self.assertEqual(len(active_lessons(self.store)), 1)
+        self.backdate(record["lesson_id"], days=40)
+        self.assertEqual(active_lessons(self.store), [])
+        # It is retired by the clock, not deleted: the text stays readable.
+        self.assertEqual(len(load_lessons(self.store)), 1)
+        self.assertTrue(is_expired(load_lessons(self.store)[0]))
+
+    def test_a_fresh_lesson_survives_the_half_life(self):
+        record = admit(self.store, self.lesson(ttl_days=10))
+        self.backdate(record["lesson_id"], days=2)
+        self.assertEqual(len(active_lessons(self.store)), 1)
+
+    def test_expiry_is_measured_against_the_lesson_own_half_life(self):
+        short = admit(self.store, self.lesson(rule_text="短半衰期的可复用规则", ttl_days=MIN_TTL_DAYS))
+        long = admit(self.store, self.lesson(rule_text="长半衰期的可复用规则", ttl_days=MAX_TTL_DAYS))
+        self.backdate(short["lesson_id"], days=MIN_TTL_DAYS + 1)
+        self.assertEqual([lesson["rule_text"] for lesson in active_lessons(self.store)],
+                         ["长半衰期的可复用规则"])
+        self.assertTrue(is_expired(self.store.get("lesson", short["lesson_id"])))
+        self.assertFalse(is_expired(self.store.get("lesson", long["lesson_id"])))
+
+    def test_the_baseline_never_expires(self):
+        ensure_baseline(self.store)
+        permanent = [lesson for lesson in load_lessons(self.store) if lesson.get("is_baseline")]
+        self.assertTrue(permanent)
+        self.backdate(permanent[0]["lesson_id"], days=4000)
+        self.assertFalse(is_expired(self.store.get("lesson", permanent[0]["lesson_id"])))
+
+    def test_an_unreadable_timestamp_is_corruption_not_permanence(self):
+        """Fail closed: a lesson whose age cannot be read must not live forever."""
+        record = self.lesson()
+        record["lesson_id"] = "a" * 32
+        self.store.put("lesson", "a" * 32,
+                       {**record, "state": "active", "created_at": "not-a-time"}, immutable=True)
+        with self.assertRaises(MemoryCorruptError):
+            active_lessons(self.store)
+
+    # ------------------------------------------------------------------ control
+
+    def test_retiring_a_lesson_removes_it_from_the_injection_set(self):
+        record = admit(self.store, self.lesson())
+        self.assertEqual(len(active_lessons(self.store)), 1)
+        retire(self.store, record["lesson_id"])
+        self.assertEqual(active_lessons(self.store), [])
+        self.assertEqual(len(load_lessons(self.store)), 1)
+
+    def test_rollback_keeps_the_baseline_and_discards_the_learned(self):
+        ensure_baseline(self.store)
+        admit(self.store, self.lesson(rule_text="第一条学到的可复用规则"))
+        admit(self.store, self.lesson(rule_text="第二条学到的可复用规则"))
+        self.assertEqual(len(active_lessons(self.store)), 3)
+        result = rollback_to_baseline(self.store)
+        self.assertEqual(result["count"], 2)
+        remaining = active_lessons(self.store)
+        self.assertEqual(len(remaining), 1)
+        self.assertTrue(remaining[0]["is_baseline"])
+
+    def test_baseline_seeding_is_idempotent(self):
+        first = ensure_baseline(self.store)
+        second = ensure_baseline(self.store)
+        self.assertTrue(first)
+        self.assertEqual(second, [])
+        self.assertEqual(len(load_lessons(self.store)), len(first))
+
+    def test_a_stale_expected_version_is_refused(self):
+        admit(self.store, self.lesson())
+        with self.assertRaises(MemoryConflictError):
+            rollback_to_baseline(self.store, expected_version="0" * 64)
+
+    def test_the_snapshot_version_changes_when_the_book_changes(self):
+        before = snapshot(self.store)["version"]
+        admit(self.store, self.lesson())
+        self.assertNotEqual(before, snapshot(self.store)["version"])
+
+    def test_rendering_is_bounded_and_carries_the_sample_size(self):
+        for index in range(20):
+            admit(self.store, self.lesson(rule_text="可复用规则编号 %d" % index, sample_size=7))
+        lines = render(active_lessons(self.store), limit=5)
+        self.assertEqual(len(lines), 5)
+        self.assertIn("n=7", lines[0])
+
+    # --------------------------------------------------------------------- wake
+
+    def settled_trade(self, index):
+        self.store.put("trade_result", "t%d" % index,
+                       {"proposal_id": "t%d" % index, "symbol": "BTC-USDT-SWAP", "direction": "long",
+                        "net_pnl": 1.0, "exit_reason": "tp2", "estimated": False,
+                        "closed_at": "2026-09-14T00:00:00+00:00"}, immutable=True)
+
+    def test_wake_is_silent_without_new_settled_evidence(self):
+        result = wake(self.store, now=datetime.now(timezone.utc))
+        self.assertFalse(result["wake"])
+        self.assertIn("no new settled trade", result["reason"])
+        self.assertIsNone(result["context"])
+
+    def test_wake_fires_once_on_a_new_settled_trade_then_cools_down(self):
+        self.settled_trade(1)
+        now = datetime.now(timezone.utc)
+        first = wake(self.store, now=now)
+        self.assertTrue(first["wake"])
+        self.assertEqual(first["context"]["settled_trades"], 1)
+        # A second call in the same interval is silent...
+        self.assertFalse(wake(self.store, now=now + timedelta(minutes=5))["wake"])
+        # ... and the evidence arrives with the bundle, so the model needs no tools.
+        self.assertIn("analytics", first["context"])
+        self.assertIn("active_lessons", first["context"])
+
+    def test_wake_can_be_forced(self):
+        result = wake(self.store, now=datetime.now(timezone.utc), force=True)
+        self.assertTrue(result["wake"])
+
+    def test_the_context_carries_the_shield_rules_to_the_author(self):
+        value = context(self.store)
+        self.assertEqual(value["min_sample_size"], MIN_SAMPLE_SIZE)
+        self.assertTrue(value["red_lines"])
+        self.assertEqual(value["ttl_days_range"], [MIN_TTL_DAYS, MAX_TTL_DAYS])
+
+
+if __name__ == "__main__":
+    unittest.main()

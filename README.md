@@ -20,6 +20,8 @@ Settlement gaps are no longer silent: when a closed execution still has no ledge
 
 No model may place, cancel or modify an order. Emergency closes are deterministic reduce-only closes; model dual-sign approval is not used for a protective action. `scripts/emergency_detector.py` is a compatibility wrapper that delegates to `supervisor tick`; it does not require an `okx` CLI.
 
+A symbol whose most recent close was a protective stop is blocked from re-entry for `stop_out_cooldown_seconds` (default 14400, 0 disables). Stop-outs are classified from evidence, not from one exit reason: the executor writes `stop_loss` only for its own soft stop, while an exchange-native trigger closes the execution as `exchange_flat` with no strategy-issued close order, which is the path both real stop-outs here took. Strategy closes, the fail-closed `unprotected` close and the `emergency` kill switch are not stop-outs (see `README_HERMES.md` step 15).
+
 Run `python scripts/analytics.py` periodically to produce a read-only performance report. It reports expectancy, profit factor, MFE/MAE and exit reasons, and may emit candidates after at least 20 trades in a group. Every candidate is advisory and includes `policy_change_required: true`; no Agent or report can change live policy.
 
 Run `python scripts/replay.py --strategy-id baseline --strategy-version challenger-1` to replay sealed snapshots offline after registering that exact strategy identity. Replay uses post-entry 1h candle extremes when available, models TP1 and 24h reductions, TP2, emergency moves and the 48h close, and applies the shared conservative cost model. It writes only `shadow_result` records and never calls private OKX APIs or changes live execution state.
@@ -89,6 +91,30 @@ Two low-frequency, advisory layers sit above the deterministic chains. Neither c
 4. `strategist.py stage <id> --version <v>` builds the full candidate configuration, registers it as a `shadow` strategy version and writes the derived config under `state/analytics/candidates/`.
 5. `strategist.py replay <id>` replays sealed snapshots against that exact configuration offline. Promotion remains the operator-only `strategy_registry` path (`shadow -> canary -> active`).
 
+### Lessons (issue #28)
+
+`scripts/lessons.py` + `scripts/lesson_writer_prompt.md`, an advisory layer that
+sits beside the two above.
+
+1. `lessons.py wake` is silent unless a new trade settled and the last review is
+   older than its interval, so idle time costs zero tokens; on `wake: true` it
+   returns the evidence bundle (settled trades, analytics, active lessons, the
+   shield's rules).
+2. The model writes `candidates/lesson-<id>.json` and submits it with
+   `lessons.py ingest`.
+3. Admission is deterministic and fail-closed: a red-line match (extreme
+   directional bias, widening/removing a stop, martingale averaging, overriding a
+   deterministic control) or a `sample_size` below 2 is refused with the matched
+   fragment named. Refusals live under `lesson_refusal`, apart from the lesson
+   authority, so they can never be injected.
+4. Admitted lessons carry a half-life (`ttl_days`, clamped 3..30) and stop being
+   injected when they expire. `lessons.py rollback` retires every non-baseline
+   lesson; the seeded baseline is exempt.
+5. Lessons are consumed only as the `lessons` block of
+   `state/analytics/latest.json`, which `proposer_prompt.md` already designates as
+   advisory context. The prompt file is untouched, so the strategy identity hash
+   is unaffected, and a lesson can never place, cancel or size an order.
+
 ## Deployment and strategy identity
 
 Any change to `scripts/proposer_prompt.md` (or to `feature_version` or `state/config.json`) changes the immutable strategy identity hash. `strategy_registry.register` refuses to overwrite a registered version, so a prompt change **must** bump `strategy_version` in `state/config.json` in the same commit; otherwise every `Supervisor` process dies at startup with `strategy version is immutable` and the whole cron chain stops (issue #19).
@@ -112,6 +138,8 @@ Unit tests are deployment-independent: they read `tests/fixtures/config.json` an
 - `scripts/market.py`: confirmed-candle validation, ATR percentile, RSI/MACD and signal evidence.
 - `scripts/supervisor.py`: inbox quarantine, TTLs, immutable hashes, review state machine and approval boundary. Ingested `proposals/` and `verdicts/` files are moved to `archive/inbox/YYYYMMDD/<folder>/` after the SQLite marker is written, so the hot inbox no longer grows without bound; the archive path is recorded in the `inbox` marker and event, and quarantined files are archived too rather than left to be re-read.
 - `scripts/regime.py`: deterministic market-regime gate and risk multiplier.
+- `scripts/stop_cooldown.py`: deterministic re-entry block after a protective stop.
+- `scripts/lessons.py`: advisory lesson store with a fail-closed admission shield.
 - `scripts/grid.py`: isolated OKX grid pilot with its own policy, records and safety gates.
 - `scripts/grid_strategy.py`: advisory grid strategist (wake / context / ingest / overlay).
 - `scripts/strategist.py`: advisory parameter candidate generator feeding replay and the registry.

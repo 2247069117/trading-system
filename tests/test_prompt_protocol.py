@@ -56,6 +56,25 @@ class PromptProtocolTests(unittest.TestCase):
         self.assertIn("replay -> canary", prompt)
         self.assertIn("never place an order", prompt)
 
+    def test_lesson_writer_prompt_lists_the_contract(self):
+        prompt = (self.scripts / "lesson_writer_prompt.md").read_text(encoding="utf-8")
+        for field in ("schema_version", "lesson_id", "category", "rule_text", "sample_size",
+                      "evidence", "ttl_days", "counter_evidence"):
+            self.assertIn(f"`{field}`", prompt)
+        self.assertIn("lessons.py wake", prompt)
+        self.assertIn("lessons.py ingest", prompt)
+        self.assertIn("no_lesson", prompt)
+        # The prompt must not invite the author to work around the shield.
+        self.assertIn("Do not try to phrase around it", prompt)
+        self.assertIn("the schema rejects them", prompt)
+
+    def test_lesson_writer_prompt_is_not_part_of_the_strategy_identity(self):
+        # Same rule as the other advisory prompts: only proposer_prompt.md is
+        # hashed, so this prompt can change without a strategy_version bump.
+        import supervisor
+        self.assertNotEqual(supervisor.active_prompt_hash(),
+                            digest((self.scripts / "lesson_writer_prompt.md").read_text(encoding="utf-8")))
+
     def test_advisory_prompts_are_not_part_of_the_strategy_identity(self):
         # Only proposer_prompt.md is hashed into the registered identity, so these
         # advisory prompts can change without a strategy_version bump (#19/#22).
