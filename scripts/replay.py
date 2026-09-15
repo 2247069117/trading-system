@@ -36,7 +36,47 @@ def _candidate(snapshot, direction, condition, strategy_id, strategy_version,
 def _simulation_config(config=None):
     return {"taker_fee_pct": .0006, "funding_reserve_pct": .002,
             "slippage_pct": .002, "reduce_at_hours": 24,
-            "close_at_hours": 48, "emergency_move_pct": .03, **(config or {})}
+            "close_at_hours": 48, "emergency_move_pct": .03,
+            # Profit ratchet (r20's three-stage ladder), OFF by default so every
+            # existing challenger/evidence path is byte-identical until a
+            # configuration explicitly enables it.
+            "profit_ratchet": False,
+            "ratchet_breakeven_r": 0.8,   # stage 1 trigger, in multiples of R
+            "ratchet_lock_r": 1.5,        # stage 2 trigger
+            "ratchet_lock_profit_r": 0.6, # stage 2 parks the stop here
+            "ratchet_buffer_pct": 0.002,  # stage 1 = entry + 0.20% (cost side)
+            **(config or {})}
+
+
+def _ratchet_stop(candidate, state, config):
+    """Where the stop would sit after applying the ratchet to a favorable peak.
+
+    Only ever tightens toward profit, never widens: a long's stop only moves up.
+    The result takes effect from the NEXT observation, never inside the bar that
+    triggered it — a 1h bar exposes only high/low/close, so any claim that the
+    trade was protected within the same bar it peaked would be inventing the
+    intra-bar path. This keeps every measured ratchet benefit to bars where the
+    protection was already in place when price came back.
+    """
+    sign = 1 if candidate["direction"] == "long" else -1
+    entry, base = float(candidate["entry"]), float(candidate["stop"])
+    risk = abs(entry - base)
+    if risk <= 0:
+        return state["stop"], state["ratchet_stage"]
+    peak = float(state.get("peak") or 0.0)
+    peak_r = sign * (peak - entry) / risk if peak else 0.0
+    stop, stage = state["stop"], state["ratchet_stage"]
+    if peak_r >= config["ratchet_lock_r"] and stage < 2:
+        stop, stage = entry + sign * risk * config["ratchet_lock_profit_r"], 2
+    elif peak_r >= config["ratchet_breakeven_r"] and stage < 1:
+        offset = max(0.0, entry * config["ratchet_buffer_pct"])
+        stop, stage = entry + sign * offset, 1
+    # Monotone: never move the stop away from price, whatever the arithmetic said.
+    if sign > 0:
+        stop = max(stop, state["stop"])
+    else:
+        stop = min(stop, state["stop"])
+    return stop, max(stage, state["ratchet_stage"])
 
 
 def _new_simulation(candidate):
@@ -44,7 +84,10 @@ def _new_simulation(candidate):
     return {"remaining": 1.0, "tp1_done": False, "time_reduced": False,
             "exits": [], "samples": [], "opened_at": opened_at,
             "last_observation_at": opened_at, "last_candle_close_at": opened_at,
-            "closed": False}
+            "closed": False,
+            # ratchet state: the live stop level, the ladder stage, and the
+            # running favorable peak used to decide raises
+            "stop": float(candidate["stop"]), "ratchet_stage": 0, "peak": None}
 
 
 def _observations(point, state):
@@ -84,8 +127,9 @@ def _add_exit(state, quantity, price, reason, at):
 def _advance_simulation(candidate, state, point, config=None):
     config = _simulation_config(config)
     sign = 1 if candidate["direction"] == "long" else -1
-    entry, stop = float(candidate["entry"]), float(candidate["stop"])
+    entry = float(candidate["entry"])
     tp1, tp2 = float(candidate["tp1"]), float(candidate["tp2"])
+    ratchet = bool(config["profit_ratchet"])
     for observation in _observations(point, state):
         if state["closed"]:
             break
@@ -95,10 +139,22 @@ def _advance_simulation(candidate, state, point, config=None):
         emergency = any(sign * (price - sample[1]) / sample[1]
                         <= -config["emergency_move_pct"] for sample in samples)
         state["samples"] = samples + [[observation["at"], price]]
+        if ratchet:
+            # Raise from PRIOR bars' peak only, then fold this bar's extreme in for
+            # the next one. This bar's own high never protects this bar's pullback.
+            state["stop"], state["ratchet_stage"] = _ratchet_stop(candidate, state, config)
+            state["peak"] = (max(state["peak"] or high, high) if sign > 0
+                             else min(state["peak"] or low, low))
+        stop = state["stop"] if ratchet else float(candidate["stop"])
         hit_stop = low <= stop if sign > 0 else high >= stop
         if hit_stop or emergency:
+            reason = "stop_loss"
+            if hit_stop and ratchet and state["ratchet_stage"] == 1:
+                reason = "ratchet_breakeven"
+            elif hit_stop and ratchet and state["ratchet_stage"] >= 2:
+                reason = "ratchet_lock"
             _add_exit(state, state["remaining"], stop if hit_stop else price,
-                      "stop_loss" if hit_stop else "emergency", observation["at"])
+                      reason if hit_stop else "emergency", observation["at"])
             continue
         if held >= config["close_at_hours"] * 3600:
             _add_exit(state, state["remaining"], price, "time_close", observation["at"])
