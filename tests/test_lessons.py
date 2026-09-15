@@ -290,6 +290,67 @@ class LessonShieldTests(unittest.TestCase):
         self.assertEqual(entry["strategy_orders"], [])
         self.assertEqual(entry["stop_out"], True)
 
+    def test_the_catalog_reports_excursions_in_units_of_risk(self):
+        """Percentages cannot answer "was this trade ever in profit?"; R can.
+
+        This is the fact that exposed the real defect in the reference deployment:
+        five settled trades all peaked between 0.0R and 1.57R while their first
+        target sat at 3.8R-6.5R, so nothing ever reached it and the whole exit
+        ladder was decorative.
+        """
+        # long: entry 100, stop 98 -> 1R = 2% of price
+        execution = {"id": "e" * 32, "proposal_id": "f" + "e" * 31, "state": "closed",
+                     "created_at": 1.0, "closed_at": 2.0, "exit_reason": "exchange_flat",
+                     "entry_price": 100.0, "orders": [],
+                     "plan": {"stop_price": 98.0, "tp1": 105.0, "tp2": 109.0},
+                     "proposal": {"symbol": "SOL-USDT-SWAP", "direction": "long"}}
+        self.store.put("execution", execution["id"], execution)
+        self.store.put("trade_result", execution["proposal_id"],
+                       {"proposal_id": execution["proposal_id"], "exit_reason": "exchange_flat",
+                        "mfe_pct": 0.03, "mae_pct": -0.01, "net_pnl": -1.0}, immutable=True)
+        entry = evidence_catalog(self.store)["entries"][0]
+        self.assertEqual(entry["risk_pct"], 0.02)          # 2% of 100
+        self.assertEqual(entry["mfe_r"], 1.5)              # +3% = 1.5R
+        self.assertEqual(entry["mae_r"], -0.5)             # -1% = -0.5R
+        self.assertEqual(entry["tp1_r"], 2.5)              # +5% = 2.5R
+        self.assertEqual(entry["tp2_r"], 4.5)              # +9% = 4.5R
+        self.assertEqual(entry["stop_price"], 98.0)
+
+    def test_a_short_is_normalised_with_the_right_sign(self):
+        execution = {"id": "a" * 32, "proposal_id": "f" + "a" * 31, "state": "closed",
+                     "created_at": 1.0, "closed_at": 2.0, "exit_reason": "stop_loss",
+                     "entry_price": 100.0, "orders": [],
+                     "plan": {"stop_price": 102.0, "tp1": 95.0, "tp2": 91.0},
+                     "proposal": {"symbol": "BTC-USDT-SWAP", "direction": "short"}}
+        self.store.put("execution", execution["id"], execution)
+        self.store.put("trade_result", execution["proposal_id"],
+                       {"proposal_id": execution["proposal_id"], "exit_reason": "stop_loss",
+                        "mfe_pct": 0.01, "mae_pct": -0.02}, immutable=True)
+        entry = evidence_catalog(self.store)["entries"][0]
+        self.assertEqual(entry["mfe_r"], 0.5)   # +1% toward a stop 2% away
+        self.assertEqual(entry["mae_r"], -1.0)
+        self.assertEqual(entry["tp1_r"], 2.5)
+        self.assertEqual(entry["tp2_r"], 4.5)
+
+    def test_risk_normalisation_is_absent_rather_than_zero_when_uncomputable(self):
+        """A missing plan must not become a fabricated 0R excursion."""
+        execution = {"id": "b" * 32, "proposal_id": "f" + "b" * 31, "state": "closed",
+                     "created_at": 1.0, "closed_at": 2.0, "exit_reason": "exchange_flat",
+                     "orders": [], "proposal": {"symbol": "SOL-USDT-SWAP", "direction": "long"}}
+        self.store.put("execution", execution["id"], execution)
+        self.store.put("trade_result", execution["proposal_id"],
+                       {"proposal_id": execution["proposal_id"], "exit_reason": "exchange_flat",
+                        "mfe_pct": 0.03}, immutable=True)
+        entry = evidence_catalog(self.store)["entries"][0]
+        self.assertNotIn("mfe_r", entry)
+        self.assertNotIn("risk_pct", entry)
+
+    def test_the_note_tells_the_author_to_read_r_fields_first(self):
+        note = context(self.store)["evidence_note"]
+        self.assertIn("mfe_r", note)
+        self.assertIn("tp1_r", note)
+        self.assertIn("*_pct", note)
+
     # ------------------------------------------------------- numeric claims in prose
 
     def test_a_count_in_the_rule_text_must_match_the_tally(self):

@@ -445,7 +445,7 @@ def evidence_catalog(store):
         result = results.get(execution.get("proposal_id")) or {}
         mechanism = value["evidence"]
         counts[mechanism] = counts.get(mechanism, 0) + 1
-        entries.append({
+        entry = {
             "execution_id": value["execution_id"],
             "proposal_id": execution.get("proposal_id"),
             "symbol": value["symbol"], "direction": value["direction"],
@@ -457,8 +457,52 @@ def evidence_catalog(store):
             "closed_at_utc": _iso(value["closed_at"]),
             "protected": execution.get("protected"),
             "strategy_orders": [order.get("reason") for order in (execution.get("orders") or [])],
-        })
+        }
+        entry.update(_risk_normalised(execution, result))
+        entries.append(entry)
     return {"entries": entries, "mechanism_counts": counts}
+
+
+def _risk_normalised(execution, result):
+    """R-normalised excursion and target distances for one closed execution.
+
+    Percentages cannot answer "was this trade ever meaningfully in profit?" — only
+    distance in units of the risk actually taken (R) can. Without this the lesson
+    author could only say "MFE 0.89%", never "peak 1.07R against a TP1 at 4.57R",
+    which is the fact that reveals a target ladder placed far out of reach.
+
+    Returns an empty dict when the plan or prices cannot support the arithmetic,
+    so a missing field never becomes a fabricated zero.
+    """
+    proposal = execution.get("proposal") or {}
+    plan = execution.get("plan") or {}
+    try:
+        entry = float(execution.get("entry_price") or proposal.get("entry_price") or 0)
+        stop = float(plan.get("stop_price") or proposal.get("stop_loss") or 0)
+    except (TypeError, ValueError):
+        return {}
+    sign = 1 if proposal.get("direction") == "long" else -1
+    risk = sign * (entry - stop)
+    if not (entry > 0 and risk > 0):
+        return {}
+
+    def in_r(price):
+        try:
+            return round(sign * (float(price) - entry) / risk, 4)
+        except (TypeError, ValueError):
+            return None
+
+    mfe = result.get("mfe_pct")
+    mae = result.get("mae_pct")
+    return {
+        "entry_price": entry,
+        "stop_price": stop,
+        "risk_pct": round(risk / entry, 6),
+        "tp1_r": in_r(plan.get("tp1") or proposal.get("tp1")),
+        "tp2_r": in_r(plan.get("tp2") or proposal.get("tp2")),
+        "mfe_r": None if mfe is None else round(float(mfe) * entry / risk, 4),
+        "mae_r": None if mae is None else round(float(mae) * entry / risk, 4),
+    }
 
 
 def _iso(epoch):
@@ -514,7 +558,14 @@ def context(store, config=None):
                 "reduction); `executor_stop` = the local soft stop fired; "
                 "`strategy_close:<reason>` = the strategy closed it on its own terms. "
                 "`evidence_mechanism_counts` is pre-computed for you: use those numbers "
-                "instead of counting the catalog yourself."),
+                "instead of counting the catalog yourself. "
+                "**Read the `*_r` fields before the `*_pct` ones.** They express "
+                "excursions and targets in units of the risk actually taken (R = the "
+                "entry-to-stop distance), which is the only scale on which 'did this "
+                "trade work?' is answerable: `mfe_r` is how far it ever ran in profit, "
+                "`tp1_r`/`tp2_r` are where the targets actually sat. A trade with "
+                "`mfe_r` well below `tp1_r` never had a reachable target — say that, "
+                "rather than describing the percentage as if it were small."),
             "analytics": summarize(store),
             "active_lessons": active_lessons(store),
             "baseline_lessons": [lesson for lesson in load_lessons(store) if lesson.get("is_baseline")],
