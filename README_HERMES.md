@@ -384,7 +384,37 @@ protocol file will happily write its final push in English otherwise.
     disagree (-0.1715R / +0.6508R). A block bootstrap reported P(net<=0)=0.000 - produced by
     resampling THREE 25-wide blocks, which cannot generate a p-value at all. The fix is to have
     the bootstrap return its block count and to refuse to quote an interval below ~8 blocks.
-23. Lessons (advisory, never live): a closed trade should not be forgotten the moment it
+23. `choppy` is a residual class, not a measurement of range-boundness — and it is the grid's
+    open gate. `regime.classify` assigns it in the `else` branch, i.e. "ATR rank below the 90th
+    percentile AND |168h slope| below the trend threshold". Consequences that hold as code-level
+    facts, independent of any statistic: it is the majority label (observed 450/606 = **74%** of
+    windows, so the gate permits opening most of the time and is barely a filter), and its trend
+    test looks back **7 days**, which cannot speak to whether the next 24 hours stays contained.
+    Do not "fix" this by fitting a threshold on the stored snapshots — see item 24.
+
+24. Count INDEPENDENT windows, not rows, and run a power calculation before tuning any gate.
+    A tempting stratification appeared here: escape rate at a ±3% band 0% / 28% / 19% / 19% / 0.8%
+    across ATR-rank quintiles, with `choppy` at 15.1% vs a 13.5% base rate. All of it came from
+    **607 rows stepped by 1 with a 96-bar forward window** — adjacent rows share 95 of 96 bars,
+    so the sample is really about **7 independent 24h windows**, and the tidy quintiles were six
+    episodes counted many times. On the 7 independent windows nothing separates (`choppy` 1/4,
+    `high_volatility` 1/3). Power analysis: distinguishing 13.5% from 8% needs ~496 independent
+    24h windows (~496 days); 13.5% from 5% needs ~181. Pooling all five symbols reaches only
+    ~35. So "which gate rule is better" was unanswerable, and the honest move was to retract the
+    claim and change nothing — including retracting a proposed improvement. Always compute
+    `rows / forward_window` and next to it the sample size a decision would require; a large
+    required-n is itself the answer to "should we tune this now?".
+25. Separate structural from statistical claims, because only one of them can be retracted.
+    "`choppy` is a residual class covering 74% of windows" is a code fact that stands forever;
+    "`choppy` has a higher escape rate" is a statistical claim this data cannot support. Mixing
+    them lets a retractable statistic drag down an unretractable structural finding — and the
+    structural one is the stronger: a class defined as "not extreme" cannot be a positive filter
+    for range-boundness, no matter how it scores on one sample. Also note what the structural
+    reading adds here: at the live ±8% parameters the 24h escape rate was **0%**, so the failure
+    mode is NOT leaving the range — it is accumulating inventory during a downtrend and realising
+    the float on close. Any "predict range-boundness" gate would be solving a non-bottleneck.
+
+26. Lessons (advisory, never live): a closed trade should not be forgotten the moment it
     settles, but an agent must not decide what becomes operational memory either. Run
     `python scripts/lessons.py wake` from a monitor-gated cron — it is silent unless a new trade
     settled and the last review is older than its interval, so idle time costs zero tokens. On
