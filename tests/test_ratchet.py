@@ -24,13 +24,7 @@ from common import validate_config
 from support import base_config, clear_env, restore_env
 
 THRESHOLDS = {"profit_ratchet": True, "breakeven_r": 0.8, "lock_r": 1.5,
-              "lock_profit_r": 0.6, "buffer_pct": 0.002}
-
-
-def proposal(direction="long", stop_loss=90.0, tp1=110.0, tp2=120.0):
-    return {"schema_version": 2, "proposal_id": "a" * 32, "snapshot_id": "b" * 32,
-            "symbol": "BTC-USDT-SWAP", "direction": direction, "stop_loss": stop_loss,
-            "tp1": tp1, "tp2": tp2}
+              "lock_profit_r": 0.6, "buffer_pct": 0.0052}
 
 
 class RatchetArithmeticTests(unittest.TestCase):
@@ -49,10 +43,15 @@ class RatchetArithmeticTests(unittest.TestCase):
     def test_stage_one_parks_above_entry_on_the_cost_side(self):
         # Long entry 100, risk 10; stage 1 pays the round-trip buffer, not the entry.
         self.assertAlmostEqual(ratchet.locked_level("long", 100, 10, 0.8, THRESHOLDS),
-                               100 + 100 * 0.002)
+                               100 + 100 * THRESHOLDS["buffer_pct"])
         # Short entry 100, risk 10; stage 1 sits BELOW entry (profit for a short).
         self.assertAlmostEqual(ratchet.locked_level("short", 100, 10, 0.8, THRESHOLDS),
-                               100 - 100 * 0.002)
+                               100 - 100 * THRESHOLDS["buffer_pct"])
+
+    def test_default_buffer_clears_the_modelled_round_trip(self):
+        # The shipped default must not be a "breakeven" level that is really a loss.
+        # Cost model: taker_fee_pct*2 + slippage_pct*2 = 0.0052.
+        self.assertGreaterEqual(ratchet.DEFAULTS["buffer_pct"], 0.0052)
 
     def test_stage_two_locks_profit_in_r(self):
         self.assertAlmostEqual(ratchet.locked_level("long", 100, 10, 1.5, THRESHOLDS), 106.0)
@@ -131,6 +130,22 @@ class RatchetConfigTests(unittest.TestCase):
     def test_oversized_buffer_is_refused(self):
         with self.assertRaises(ValueError):
             validate_config(base_config(profit_ratchet=True, buffer_pct=0.5))
+
+    def test_buffer_below_the_round_trip_is_refused(self):
+        # The measured failure: a 0.002 buffer against a 0.0052 round trip made every
+        # stage-1 exit a guaranteed net loss (0 of 151 were wins). A "breakeven" stop
+        # that cannot clear costs is a loss-taking stop, so it is refused outright.
+        with self.assertRaises(ValueError) as caught:
+            validate_config(base_config(profit_ratchet=True, buffer_pct=0.002))
+        self.assertIn("round-trip", str(caught.exception))
+
+    def test_the_guard_follows_the_configured_costs(self):
+        # The floor is derived from the config's own cost model, not hard-coded: a
+        # pricier venue must demand a wider buffer for the same rule.
+        validate_config(base_config(profit_ratchet=True, buffer_pct=0.0053))
+        with self.assertRaises(ValueError):
+            validate_config(base_config(profit_ratchet=True, buffer_pct=0.0053,
+                                        slippage_pct=0.005))
 
 
 if __name__ == "__main__":

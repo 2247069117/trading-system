@@ -4,8 +4,13 @@ The ratchet (r20's three-stage profit ladder) is measured here before anyone can
 ship it into live execution:
 
   stage 0: stop at the structural level (entry - 1R)
-  stage 1: peak >= 0.8R -> stop to entry + 0.2% buffer  (breakeven)
-  stage 2: peak >= 1.5R -> stop to entry + 0.6R         (locked profit)
+  stage 1: peak >= 0.8R -> stop to entry + the cost buffer    (breakeven)
+  stage 2: peak >= 1.5R -> stop to entry + 0.6R               (locked profit)
+
+Stage 1 is only "breakeven" if its buffer clears the round-trip cost, so the shipped
+default is derived from the cost model (2 x taker + 2 x slippage = 0.0052) and
+`validate_config` refuses anything narrower. A buffer below it books a guaranteed
+loss on every stage-1 exit, which is a loss-taking stop wearing a breakeven label.
 
 The property that makes the measurement honest is the intra-bar rule: a 1h candle
 exposes only high/low/close, so a bar that runs to 1.6R and collapses to the
@@ -21,6 +26,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
+import ratchet
 from replay import _simulate
 
 BASE = {"taker_fee_pct": .0006, "funding_reserve_pct": .002, "slippage_pct": .002,
@@ -76,7 +82,10 @@ class ProfitRatchetReplayTests(unittest.TestCase):
     def test_breakeven_stage_parks_at_entry_plus_buffer(self):
         r = _simulate(CAND, [bar(0, 100, 109, 101, 108), bar(1, 108, 108, 89, 92)], RATCHET)
         self.assertEqual(r["exit_reason"], "ratchet_breakeven")
-        self.assertAlmostEqual(r["exit_price"], 100.2)  # entry + 0.2%
+        # Derived from the shipped default rather than hard-coded, so this cannot keep
+        # passing while the default drifts below the cost line it must clear.
+        self.assertAlmostEqual(r["exit_price"], 100.0 * (1 + ratchet.DEFAULTS["buffer_pct"]))
+        self.assertGreaterEqual(ratchet.DEFAULTS["buffer_pct"], 2 * (BASE["taker_fee_pct"] + BASE["slippage_pct"]))
 
     def test_a_trade_that_never_reaches_the_trigger_is_untouched(self):
         future = [bar(0, 100, 104, 99, 104), bar(1, 104, 104, 89, 89)]

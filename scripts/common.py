@@ -213,8 +213,18 @@ def validate_config(config):
             raise ValueError("invalid config: ratchet lock_profit_r must be > 0")
         # A stage-1 level at or below the entry price is not a breakeven stop, and a
         # buffer this large would park the stop above the market on a tight plan.
-        if not 0 <= value["buffer_pct"] <= 0.01:
+        if not 0 < value["buffer_pct"] <= 0.01:
             raise ValueError("invalid config: ratchet buffer_pct must be within 0..0.01")
+        # A stage-1 stop that sits closer to entry than the modelled round trip books a
+        # guaranteed net LOSS on every exit that reaches it - "breakeven" that is not
+        # breakeven. Measured: a 0.002 buffer against a 0.0052 round trip turned all 151
+        # stage-1 exits into losses averaging -0.42R, and 0 of them were net wins.
+        round_trip = 2 * (config["taker_fee_pct"] + config["slippage_pct"])
+        if value["buffer_pct"] < round_trip:
+            raise ValueError("invalid config: ratchet buffer_pct %.4f is below the modelled "
+                             "round-trip cost %.4f (2 x taker_fee_pct + 2 x slippage_pct), which "
+                             "would make every stage-1 exit a net loss"
+                             % (value["buffer_pct"], round_trip))
     if config["mode"] == "live" and os.environ.get("TRADING_ENABLE_LIVE") != "YES":
         raise ValueError("live mode also requires TRADING_ENABLE_LIVE=YES")
     return config

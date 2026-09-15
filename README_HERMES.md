@@ -247,18 +247,35 @@ protocol file will happily write its final push in English otherwise.
 16. A protective stop ladder sells the tail that pays (measured, then reverted). Four of the five
     settled trades gave back an excursion of >=0.8R and never reached half of TP1, so a ladder
     locking breakeven at 0.8R and 0.6R of profit at 1.5R was implemented in `ratchet.py`, wired
-    into `executor.py`, and measured against the sealed snapshots. It made expectancy *worse*
-    (mean R -0.422 vs -0.407; profit factor 0.157 vs 0.246), which on its own is a weak argument
-    because a risk rule is not bought with expectancy. So the claim it actually rests on was
-    measured too: dispersion genuinely fell (stddev 0.812 vs 0.875) and the loss tail genuinely
-    shrank (bottom decile +5.3R), **but the payoff tail lost 34R - 16% of the top decile - and the
-    cumulative-R drawdown got deeper, not shallower (+3%)**. That removes the last reason to keep
-    it: it did not even buy risk reduction in exchange for the expectancy it spent. The mechanism
-    is structural, not a tuning failure. This book wins ~27% of trades against TP1 targets of
-    3.8-6.5R, so it is paid by the right tail; any exit that tightens early clips exactly those
-    trades. Weigh this against every future "protect the profit" idea before implementing it.
-    A rule that flips sign on ~1% more data agrees: the earlier reading of the same ladder was
-    favourable (-0.470 vs -0.538) on 32 fewer snapshots. The executor integration was therefore
+    into `executor.py`, and measured against the sealed snapshots. It made expectancy worse (mean
+    R -0.422 vs -0.407; profit factor 0.157 vs 0.246). Two further findings matter more than that
+    headline, and both are traps for the next person:
+
+    (a) **A "breakeven" stop that does not clear the round trip is a loss-taking stop.** The first
+    test set `buffer_pct = 0.002` (0.2% above entry) while the cost model charges
+    `taker_fee_pct*2 + slippage_pct*2 = 0.0052`. Every one of the 151 stage-1 exits therefore
+    booked a guaranteed -0.32% of notional, averaging -0.42R, and **0 of 151 were net wins**; 44 of
+    them were baseline winners converted into losses. That single mis-set parameter, not the idea
+    of protecting profit, produced the 2.2-point win-rate drop. `validate_config` now refuses a
+    buffer below the configured round trip, and the shipped default is the round trip itself.
+
+    (b) **A stop already through the market must not be filled at the stop price.** Correcting the
+    buffer appeared to reverse the verdict - wider buffers improved mean R monotonically up to
+    -0.229 at `buffer_pct = 0.0150`, beating baseline on four of five measures. That was an
+    artifact: typical risk here is ~0.79% of entry, so a peak of 0.8R is only ~0.63%, and any wider
+    buffer parks the stage-1 stop ABOVE the peak that triggered it - the stop is then already past
+    the market and must fire at once, yet `_advance_simulation` still booked the fill at the stop
+    price. Re-running with an honest fill (use the observed price when the stop is behind it)
+    removed the entire gain: **505 fabricated fills at 0.0150**, and every setting loses to
+    baseline (-0.4651 / -0.4778 / -0.4744 / -0.4750 vs -0.4402). The same check shows the
+    baseline itself carries 164 optimistic gap-through fills worth ~0.034R, which is a
+    pre-existing property of the cost model, not of the ladder.
+
+    Verdict unchanged, reason now solid: on honest fills no buffer setting beats the baseline, and
+    the payoff tail is cut throughout (top decile -34R at the original setting). The mechanism is
+    structural: this book wins ~27% of trades against TP1 targets of 3.8-6.5R, so it is paid by
+    the right tail, and any exit that tightens early clips exactly those trades. Weigh that against
+    every future "protect the profit" idea before implementing one. The executor integration was
     reverted - an amendment path nothing enables is dead code, and "the executor can now move a
     stop" is a precondition for a future rule, not a benefit of its own. What remains is the
     measurement rig (`ratchet.py` + the ladder in `replay.py`, off by default) and the config
