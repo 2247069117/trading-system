@@ -18,38 +18,37 @@ class PromptProtocolTests(unittest.TestCase):
         self.assertIn("never invent an ID, reuse an older snapshot", prompt)
         self.assertIn("including no `*_skipped.json` diagnostics", prompt)
 
-    def test_proposer_lists_net_rr_formula_and_thresholds(self):
+    def test_proposer_points_at_the_checker_for_rr(self):
+        # This test used to assert the R:R formula was pasted into the prompt - i.e. it
+        # required the very duplication that drifted three times. Now the prompt must
+        # route the decision to `proposal_check.py`, and may only restate the parts that
+        # cannot drift because they are in the contract, not in policy: the target is
+        # tp1 (never tp2) and the thresholds come from the checker.
         prompt = (self.scripts / "proposer_prompt.md").read_text(encoding="utf-8")
-        self.assertIn("risk = s*(entry-stop_loss)", prompt)
-        self.assertIn("reward = s*(tp1-entry)", prompt)
-        self.assertIn("cost = entry*(2*taker_fee_pct+expected_slippage_pct"
-                      "+expected_funding_pct)", prompt)
-        self.assertIn("rr = (reward-cost)/(risk+cost)", prompt)
-        self.assertIn("strong >= 2.0", prompt)
-        self.assertIn("medium >= 2.5", prompt)
-        self.assertIn("weak >= 3.0", prompt)
-        self.assertIn("Always calculate R:R to **tp1**; NEVER use tp2", prompt)
+        self.assertIn("python scripts/proposal_check.py", prompt)
+        self.assertIn("rr_threshold", prompt)
+        self.assertIn("NEVER tp2", prompt)
 
     def test_proposer_respects_the_regime_gate(self):
         prompt = (self.scripts / "proposer_prompt.md").read_text(encoding="utf-8")
         self.assertIn("disabled_conditions", prompt)
         self.assertIn("condition_disabled_by_regime", prompt)
-        self.assertIn("do not inflate risk_pct", prompt)
+        self.assertIn("inflate risk_pct", prompt)
 
-    def test_proposer_is_told_the_real_risk_ceiling(self):
-        # The prompt must state the ceiling the gate actually enforces. It previously
-        # described the regime multiplier as sizing the position down and told the
-        # Proposer a proposal at the strength cap was fine - while the gate shrinks the
-        # allowance itself, so 18 proposals that were legal against the cap were refused
-        # as `risk_budget_exceeded`, the largest single gate error at 34% of all
-        # proposals. A prompt carrying a different formula than the gate is a silent
-        # throughput leak, so pin the formula, not a paraphrase.
+    def test_the_prompt_defers_arithmetic_to_the_checker(self):
+        # The arithmetic must live in code, not in the prompt. Three separate drifts came
+        # from the prompt hand-mirroring gate rules (the cost formula, the risk ceiling,
+        # the ATR floor), and one had even been pinned by a test asserting the WRONG
+        # wording. So require the prompt to call the real gate, and require it not to
+        # re-inline the numbers that drift.
         prompt = (self.scripts / "proposer_prompt.md").read_text(encoding="utf-8")
-        self.assertIn("min(max_risk_pct", prompt)
-        self.assertIn("risk_multiplier", prompt)
-        self.assertIn("risk_budget_exceeded", prompt)
-        for cap in ("0.005", "0.003", "0.0015"):
-            self.assertIn(cap, prompt, "the per-strength cap %s is missing" % cap)
+        self.assertIn("proposal_check.py", prompt)
+        self.assertIn("ok: true", prompt)
+        self.assertIn("state/tmp/", prompt)
+        for inlined in ("0.0015", "2*taker_fee_pct", "min(max_risk_pct"):
+            self.assertNotIn(inlined, prompt,
+                             "the prompt re-inlined %r, which will drift from the gate"
+                             % inlined)
 
     def test_grid_strategist_prompt_lists_the_contract(self):
         prompt = (self.scripts / "grid_strategist_prompt.md").read_text(encoding="utf-8")

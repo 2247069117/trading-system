@@ -1,7 +1,7 @@
 {
   "version": 2,
   "strategy_id": "baseline",
-  "strategy_version": "baseline-10",
+  "strategy_version": "baseline-11",
   "feature_version": "market-2",
   "mode": "live",
   "symbols": [

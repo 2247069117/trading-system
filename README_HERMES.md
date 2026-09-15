@@ -317,7 +317,35 @@ protocol file will happily write its final push in English otherwise.
     caught it. `proposer_prompt.md` discloses the floor so the Proposer self-filters instead of
     earning quarantined rounds; that is why this rode with a `strategy_version` bump.
 
-18. Lessons (advisory, never live): a closed trade should not be forgotten the moment it
+18. Never let a prompt restate the gate's arithmetic. Three separate drifts, all silent, all
+    costing real proposals: the cost formula (the prompt kept `2*taker_fee_pct+funding_reserve_pct`
+    after the model was recalibrated), the risk ceiling (the prompt described the regime
+    multiplier as sizing the position down and told the Proposer a proposal at the strength cap
+    was fine, while `evaluate` computes `min(max_risk_pct, strength cap) * risk_multiplier` - so
+    `risk_budget_exceeded` became the largest single gate error at 34% of all proposals, 18 of
+    those 23 legal against the cap alone), and the ATR stop floor (never mentioned in the prompt
+    at all, yet `sl_inside_atr` refuses any stop closer to entry than one ATR, and it is now the
+    dominant recent error). One of these had even been *pinned by a test asserting the wrong
+    wording*, so the suite stayed green throughout. The durable fix is not a fourth patch:
+    `scripts/proposal_check.py` runs the real gate on a candidate and prints both its verdict and
+    a `limits` block (`risk_limit`, both stop floors, `rr_threshold`, `cost_fraction`, snapshot
+    validity), and `proposer_prompt.md` now requires running it and submitting only on
+    `ok: true` rather than restating any formula. The checker resolves the regime through
+    `gate_view`, the same call `evaluate` makes, because reading the multiplier directly would
+    print a limit the gate is not enforcing - the identical two-places-disagree defect. Its tests
+    assert each printed limit at its boundary: a candidate on the printed limit must pass the
+    corresponding check and one just past it must fail, which is what makes the numbers
+    actionable rather than decorative. Historical proposals cannot validate a checker like this
+    (aged snapshots, a moved regime and a gate that has since gained a rule make every
+    comparison meaningless), so validate against the live gate in a test instead.
+
+    Also worth recording from the same audit: date every loss before fixing it. `stale_snapshot`
+    (13 occurrences) looked like a live TTL race, but its last occurrence was four days earlier -
+    already fixed - while the `*_skipped.json` quarantine storm (71 events) had stopped the day
+    the prompt banned those files. Only the verdict-quarantine class (`no live review`) and
+    `sl_inside_atr` were still active.
+
+19. Lessons (advisory, never live): a closed trade should not be forgotten the moment it
     settles, but an agent must not decide what becomes operational memory either. Run
     `python scripts/lessons.py wake` from a monitor-gated cron — it is silent unless a new trade
     settled and the last review is older than its interval, so idle time costs zero tokens. On

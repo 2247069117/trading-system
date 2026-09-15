@@ -134,6 +134,8 @@ sits beside the two above.
 
 Any change to `scripts/proposer_prompt.md` (or to `feature_version` or `state/config.json`) changes the immutable strategy identity hash. `strategy_registry.register` refuses to overwrite a registered version, so a prompt change **must** bump `strategy_version` in `state/config.json` in the same commit; otherwise every `Supervisor` process dies at startup with `strategy version is immutable` and the whole cron chain stops (issue #19).
 
+Run `python scripts/proposal_check.py <path>` to pre-flight a candidate proposal against the gate that will judge it. It reproduces `supervisor.py submit` (schema validation, identity match, snapshot lookup, `evaluate`) and prints `ok`, the exact `errors`, and a `limits` block with every number a candidate must satisfy: `risk_limit`, `min_stop_distance_pct`, `min_stop_distance_atr_pct`, `rr_threshold`, `cost_fraction`, plus the snapshot's remaining validity. `proposer_prompt.md` requires the Proposer to run it and to submit only on `ok: true`, and deliberately no longer restates the arithmetic: the prompt previously hand-mirrored the cost formula, the risk ceiling and the ATR stop floor, and drifted from the gate in all three, silently destroying proposals that looked legal (see `README_HERMES.md` item 18). Read-only — it writes no state and cannot place an order.
+
 Run the preflight after every `git pull` and before restarting cron:
 
 ```
