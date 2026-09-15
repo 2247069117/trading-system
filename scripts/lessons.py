@@ -373,6 +373,28 @@ def context(store, config=None):
             "red_lines": [pattern for pattern, _ in POISON_PATTERNS]}
 
 
+def peek(store, config=None, now=None):
+    """Would `wake` fire? Read-only, so a monitor can gate on it.
+
+    The monitor must not consume the wake it is gating: `wake` records the run,
+    so a monitor that called it would leave the agent with `wake: false`.
+    """
+    policy = wake_policy(config)
+    now = _as_epoch(now)
+    if not policy["enabled"]:
+        return {"wake": False, "reason": "lessons disabled"}
+    state = store.get("lessons_run", "last") or {}
+    settled = len(store.all("trade_result"))
+    last_count = int(state.get("settled_trades") or 0)
+    last_at = float(state.get("at_epoch") or 0)
+    if settled - last_count < policy["min_new_trades"]:
+        return {"wake": False,
+                "reason": "no new settled trade (saw %s, last review %s)" % (settled, last_count)}
+    if now - last_at < policy["min_interval_seconds"]:
+        return {"wake": False, "reason": "reviewed %s minutes ago" % int((now - last_at) // 60)}
+    return {"wake": True, "reason": "new settled evidence", "settled_trades": settled}
+
+
 def wake(store, config=None, now=None, force=False):
     """Wake at most once per `min_interval_seconds` and only when the book moved.
 
@@ -403,7 +425,7 @@ def wake(store, config=None, now=None, force=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["wake", "ingest", "list", "status",
+    parser.add_argument("command", choices=["wake", "peek", "ingest", "list", "status",
                                             "retire", "rollback", "seed-baseline", "audit"])
     parser.add_argument("argument", nargs="?")
     parser.add_argument("--source", default=None)
@@ -417,6 +439,8 @@ def main():
             value = {"created": ensure_baseline(store)}
         elif args.command == "wake":
             value = wake(store, now=None, force=args.force)
+        elif args.command == "peek":
+            value = peek(store)
         elif args.command == "ingest":
             ensure_baseline(store)
             value = admit(store, read_json(args.argument), source=args.source or args.argument)

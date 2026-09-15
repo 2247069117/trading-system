@@ -27,7 +27,7 @@ from common import Store, canonical, digest
 from support import clear_env, restore_env
 from lessons import (MAX_TTL_DAYS, MIN_SAMPLE_SIZE, MIN_TTL_DAYS, MemoryConflictError,
                      MemoryCorruptError, active_lessons, admit, audit_lesson, context,
-                     ensure_baseline, is_expired, load_lessons, load_refusals, render,
+                     ensure_baseline, is_expired, load_lessons, load_refusals, peek, render,
                      retire, rollback_to_baseline, snapshot, wake)
 
 
@@ -262,6 +262,20 @@ class LessonShieldTests(unittest.TestCase):
         # ... and the evidence arrives with the bundle, so the model needs no tools.
         self.assertIn("analytics", first["context"])
         self.assertIn("active_lessons", first["context"])
+
+    def test_peek_is_read_only_so_a_monitor_does_not_consume_the_wake(self):
+        """The monitor gates on `peek`; if it consumed the wake, the agent would
+        then see `wake: false` and the evidence would never be reviewed."""
+        self.settled_trade(1)
+        now = datetime.now(timezone.utc)
+        self.assertTrue(peek(self.store, now=now)["wake"])
+        self.assertTrue(peek(self.store, now=now)["wake"])  # still true, twice
+        self.assertTrue(wake(self.store, now=now)["wake"])  # the real wake still fires
+        self.assertFalse(peek(self.store, now=now)["wake"])  # and now it is consumed
+
+    def test_peek_reports_the_same_reason_as_wake_when_silent(self):
+        now = datetime.now(timezone.utc)
+        self.assertEqual(peek(self.store, now=now)["reason"], wake(self.store, now=now)["reason"])
 
     def test_wake_can_be_forced(self):
         result = wake(self.store, now=datetime.now(timezone.utc), force=True)
