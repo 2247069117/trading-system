@@ -31,7 +31,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from adopt import adopt, rollback_config
 from strategist import replay_candidate
-from common import ROOT, Store, canonical, digest, load_config, save_json, utcnow
+from common import (ROOT, Store, canonical, digest, load_config, read_json, save_json,
+                    utcnow)
 from strategy_registry import (EVIDENCE_MODEL_VERSION, current_status, list_strategies,
                                promote, retire, score, strategy_identity, strategy_key)
 
@@ -256,10 +257,23 @@ def prepare(store, config, policy=None, limit=1):
             skipped.append({"version": staged.get("version"), "reason": "limit reached"})
             continue
         version = staged.get("version")
-        key = strategy_key(staged.get("strategy_id", ""), version)
+        # `stage()` records only version/config_path/policy_hash, so the strategy_id must
+        # come from the candidate's own derived config - the same file `replay_candidate`
+        # reads. Defaulting it to "" here silently produced a "not registered" skip for
+        # every candidate, which is the quiet-stall shape this function exists to remove.
+        try:
+            strategy_id = read_json(staged["config_path"]).get("strategy_id")
+        except (OSError, ValueError, KeyError):
+            strategy_id = None
+        if not strategy_id:
+            candidate = store.get("candidate", staged.get("candidate_id")) or {}
+            strategy_id = ((candidate.get("based_on") or {}).get("strategy_id")
+                           or config.get("strategy_id"))
+        key = strategy_key(strategy_id or "", version)
         strategy = store.get("strategy", key)
         if not strategy:
-            skipped.append({"version": version, "reason": "not registered"})
+            skipped.append({"version": version, "strategy_id": strategy_id,
+                            "reason": "not registered"})
             continue
         # The status lives in its own record; reading it off the strategy row yields None and
         # would classify every candidate as already decided.

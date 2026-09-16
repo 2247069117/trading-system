@@ -11,6 +11,7 @@ tests are about refusals as much as about actions:
     promotion, and records the numbers that justified it.
 """
 import json
+import pathlib
 import shutil
 import sys
 import tempfile
@@ -68,13 +69,22 @@ class Base(unittest.TestCase):
                             "net_pnl": pnl}, immutable=True)
 
     def stage(self, version, candidate_id=None, policy_hash=None):
-        """Register a staged candidate, as `strategist.py stage` does."""
+        """Register a staged candidate the way `strategist.py stage` really does.
+
+        `stage()` writes only version/config_path/policy_hash - no strategy_id. So the
+        fixture must NOT inject one, or it would hide the bug where `prepare()` looked up
+        the registry with an empty strategy_id and skipped every candidate as
+        "not registered".
+        """
         candidate = candidate_id or (version + "-cid").ljust(32, "0")
+        derived = dict(self.config, strategy_version=version)
+        path = pathlib.Path(self.root) / "state" / "analytics" / "candidates" / (candidate + "-config.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(derived), encoding="utf-8")
         self.store.put("candidate_stage", candidate,
                        {"candidate_id": candidate, "version": version,
-                        "strategy_id": self.config.get("strategy_id", "baseline"),
+                        "config_path": str(path),
                         "policy_hash": policy_hash or "h" * 64,
-                        "config_path": str(self.config.get("_path") or ""),
                         "at": "2026-09-16T00:00:00+00:00"})
         return candidate
 
@@ -194,6 +204,25 @@ class PrepareEvidenceTests(Base):
         self.assertEqual(result["prepared"][0]["shadow_results"], 1620)
         self.assertFalse(result["prepared"][0]["eligible"],
                          "generating evidence must not imply the candidate passed")
+
+    def test_a_stage_without_strategy_id_still_resolves_the_registry_entry(self):
+        """`stage()` records no strategy_id; prepare() must not therefore skip it."""
+        calls = []
+        original = autopromote.replay_candidate
+        autopromote.replay_candidate = lambda *a, **k: (calls.append(a[2]),
+                                                        {"shadow_results": 7, "report": {}})[1]
+        try:
+            self.add_version("baseline-2", "shadow")
+            candidate = self.stage("baseline-2")
+            staged = self.store.get("candidate_stage", candidate)
+            self.assertNotIn("strategy_id", staged,
+                             "if stage() ever starts writing strategy_id this test is moot")
+            result = autopromote.prepare(self.store, self.config,
+                                         {"auto_promote_enabled": True}, limit=1)
+        finally:
+            autopromote.replay_candidate = original
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("not registered", json.dumps(result.get("skipped", [])))
 
     def test_the_limit_is_respected(self):
         for version in ("baseline-2", "baseline-3"):
