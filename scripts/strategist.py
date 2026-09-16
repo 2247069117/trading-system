@@ -330,6 +330,31 @@ def review(store, config, candidate_id):
             "note": "review only; state/config.json is never written by this command"}
 
 
+def record_review(store, config, candidate_id, verdict, reviewer, reason=""):
+    """Record a second-model verdict for a staged candidate.
+
+    Promotion requires a `pass` bound to the STAGED POLICY HASH, so a review cannot be
+    stale, cannot be reused after the candidate is re-staged, and cannot be transferred to
+    a different revision. This is the diversity the operator asked for: a model does not
+    get sole authority, because a different model must clear it - and neither of them gets
+    the final word, because the evidence gate still decides.
+    """
+    if verdict not in ("pass", "reject"):
+        raise ValueError("verdict must be pass or reject")
+    if not reviewer or len(str(reviewer)) < 3:
+        raise ValueError("a reviewer identity is required")
+    staged = store.get("candidate_stage", candidate_id)
+    if not staged:
+        raise ValueError("stage the candidate before reviewing it")
+    value = {"candidate_id": candidate_id, "version": staged["version"],
+             "policy_hash": staged["policy_hash"], "verdict": verdict,
+             "reviewer": str(reviewer)[:120], "reason": (reason or "")[:1000],
+             "at": utcnow()}
+    store.put("strategy_review", candidate_id, value)
+    store.event("candidate_reviewed", value)
+    return value
+
+
 def replay_candidate(store, config, candidate_id, horizon=16):
     load_candidate(store, candidate_id)
     staged = store.get("candidate_stage", candidate_id)
@@ -356,6 +381,9 @@ def main():
     parser.add_argument("--version", help="challenger version for stage")
     parser.add_argument("--horizon", type=int, default=16)
     parser.add_argument("--force", action="store_true", help="wake even if already run today")
+    parser.add_argument("--verdict", choices=["pass", "reject"], help="review verdict to record")
+    parser.add_argument("--reviewer", help="who reviewed (model/provider identity)")
+    parser.add_argument("--reason", default="", help="why the verdict, for the audit trail")
     parser.add_argument("--output", default=str(Path(ROOT) / "state" / "analytics" / "strategist.json"))
     args = parser.parse_args()
     config = load_config()
@@ -374,7 +402,11 @@ def main():
         elif args.command == "list":
             result = {"candidates": store.all("candidate")}
         elif args.command == "review":
-            result = review(store, config, args.argument)
+            if args.verdict:
+                result = record_review(store, config, args.argument, args.verdict,
+                                       args.reviewer, args.reason)
+            else:
+                result = review(store, config, args.argument)
         elif args.command == "stage":
             if not args.version:
                 raise SystemExit("stage requires --version")

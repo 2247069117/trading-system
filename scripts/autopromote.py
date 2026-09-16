@@ -74,6 +74,21 @@ def _persist_score(store, report):
     return key
 
 
+def review_verdict(store, version):
+    """The review bound to this version's STAGED policy hash, if any.
+
+    Binding matters: an unbound verdict could be replayed after the candidate changed, so a
+    `pass` only counts for the exact revision it was written against.
+    """
+    for staged in store.all("candidate_stage"):
+        if staged.get("version") != version:
+            continue
+        review = store.get("strategy_review", staged.get("candidate_id"))
+        if review and review.get("policy_hash") == staged.get("policy_hash"):
+            return review
+    return None
+
+
 def decide(store, config, policy=None):
     """Return the single action the evidence supports, or `none` with a reason."""
     policy = policy or {}
@@ -112,10 +127,15 @@ def decide(store, config, policy=None):
                                  current["trades"], baseline["trades"])}
 
     # --- 2. Advance a canary that has cleared the same gate, replacing the incumbent ---
+    require_review = policy.get("require_review", True)
     for candidate in by_status.get("canary", []):
         report, reason = _score_report(store, config, candidate)
         if not report or not report.get("eligible"):
             continue
+        if require_review:
+            review = review_verdict(store, candidate["version"])
+            if not review or review.get("verdict") != "pass":
+                continue                      # a second model has not cleared this revision
         if not active:
             return {"action": "promote_active", "reason": "canary cleared the gate and no "
                     "strategy is active", "version": candidate["version"],
@@ -131,6 +151,10 @@ def decide(store, config, policy=None):
         report, reason = _score_report(store, config, candidate)
         if not report or not report.get("eligible"):
             continue
+        if require_review:
+            review = review_verdict(store, candidate["version"])
+            if not review or review.get("verdict") != "pass":
+                continue                      # a second model has not cleared this revision
         return {"action": "promote_canary", "reason": "challenger cleared the evidence gate",
                 "version": candidate["version"], "score_id": report.get("score_id"),
                 "score_reason": reason,

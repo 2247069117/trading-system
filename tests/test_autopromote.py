@@ -67,6 +67,18 @@ class Base(unittest.TestCase):
                             "simulation_version": simulation_version or EVIDENCE_MODEL_VERSION,
                             "net_pnl": pnl}, immutable=True)
 
+    def approve(self, version, candidate_id=None):
+        """Stage + a bound second-model pass: the precondition promotion now requires."""
+        candidate = candidate_id or (version + "-cid").ljust(32, "0")
+        self.store.put("candidate_stage", candidate,
+                       {"candidate_id": candidate, "version": version,
+                        "policy_hash": "h" * 64, "at": "2026-09-16T00:00:00+00:00"})
+        self.store.put("strategy_review", candidate,
+                       {"candidate_id": candidate, "verdict": "pass",
+                        "policy_hash": "h" * 64, "reviewer": "other-model",
+                        "at": "2026-09-16T00:00:00+00:00"})
+        return candidate
+
     def stash_config(self, version, config=None):
         """The precondition `adopt` creates in production: the superseded policy is kept."""
         self.store.put("config_history", version,
@@ -107,6 +119,7 @@ class ChallengerGateTests(Base):
     def test_an_eligible_challenger_advances_to_canary(self):
         self.add_version("baseline-2", "shadow")
         self.add_shadow_evidence("baseline-2", [10, 10, 10, 10])
+        self.approve("baseline-2")
         decision = autopromote.decide(self.store, self.config, {"auto_promote_enabled": True})
         self.assertEqual(decision["action"], "promote_canary")
         self.assertEqual(decision["version"], "baseline-2")
@@ -117,6 +130,63 @@ class ChallengerGateTests(Base):
         decision = autopromote.decide(self.store, self.config, {"auto_promote_enabled": True})
         self.assertEqual(decision["action"], "none",
                          "stale evidence must not satisfy the gate")
+
+
+class ReviewGateTests(Base):
+    """A model must not have sole authority: a second model clears the revision first."""
+
+    def stage(self, version, candidate_id="c" * 32, policy_hash=None):
+        self.store.put("candidate_stage", candidate_id,
+                       {"candidate_id": candidate_id, "version": version,
+                        "policy_hash": policy_hash or "h" * 64, "at": "2026-09-16T00:00:00+00:00"})
+        return candidate_id
+
+    def review(self, candidate_id, verdict, policy_hash=None):
+        self.store.put("strategy_review", candidate_id,
+                       {"candidate_id": candidate_id, "verdict": verdict,
+                        "policy_hash": policy_hash or "h" * 64, "reviewer": "other-model",
+                        "at": "2026-09-16T00:00:00+00:00"})
+
+    def test_an_eligible_challenger_without_a_review_is_not_advanced(self):
+        self.add_version("baseline-2", "shadow")
+        self.add_shadow_evidence("baseline-2", [10, 10, 10, 10])
+        self.stage("baseline-2")
+        decision = autopromote.decide(self.store, self.config, {"auto_promote_enabled": True})
+        self.assertEqual(decision["action"], "none",
+                         "evidence alone must not be enough while a review is required")
+
+    def test_a_rejected_review_blocks_promotion(self):
+        self.add_version("baseline-2", "shadow")
+        self.add_shadow_evidence("baseline-2", [10, 10, 10, 10])
+        candidate = self.stage("baseline-2")
+        self.review(candidate, "reject")
+        decision = autopromote.decide(self.store, self.config, {"auto_promote_enabled": True})
+        self.assertEqual(decision["action"], "none")
+
+    def test_a_pass_bound_to_a_different_revision_does_not_count(self):
+        self.add_version("baseline-2", "shadow")
+        self.add_shadow_evidence("baseline-2", [10, 10, 10, 10])
+        candidate = self.stage("baseline-2", policy_hash="a" * 64)
+        self.review(candidate, "pass", policy_hash="b" * 64)      # stale revision
+        decision = autopromote.decide(self.store, self.config, {"auto_promote_enabled": True})
+        self.assertEqual(decision["action"], "none",
+                         "a pass must only count for the revision it was written against")
+
+    def test_a_bound_pass_lets_the_challenger_advance(self):
+        self.add_version("baseline-2", "shadow")
+        self.add_shadow_evidence("baseline-2", [10, 10, 10, 10])
+        candidate = self.stage("baseline-2")
+        self.review(candidate, "pass")
+        decision = autopromote.decide(self.store, self.config, {"auto_promote_enabled": True})
+        self.assertEqual(decision["action"], "promote_canary")
+
+    def test_reviews_can_be_waived_explicitly(self):
+        self.add_version("baseline-2", "shadow")
+        self.add_shadow_evidence("baseline-2", [10, 10, 10, 10])
+        self.stage("baseline-2")
+        decision = autopromote.decide(self.store, self.config,
+                                      {"auto_promote_enabled": True, "require_review": False})
+        self.assertEqual(decision["action"], "promote_canary")
 
 
 class ExclusivityTests(Base):
@@ -131,6 +201,7 @@ class ExclusivityTests(Base):
         self.add_version("baseline-1", "active")
         self.add_version("baseline-2", "canary")
         self.add_shadow_evidence("baseline-2", [10, 10, 10, 10])
+        self.approve("baseline-2")
         decision = autopromote.decide(self.store, self.config, {"auto_promote_enabled": True})
         self.assertEqual(decision["action"], "promote_active")
         self.assertEqual(decision["retire"], "baseline-1")
@@ -139,6 +210,7 @@ class ExclusivityTests(Base):
         self.add_version("baseline-1", "active")
         self.add_version("baseline-2", "canary")
         self.add_shadow_evidence("baseline-2", [10, 10, 10, 10])
+        self.approve("baseline-2")
         decision = autopromote.decide(self.store, self.config, {"auto_promote_enabled": True})
         autopromote.apply(self.store, decision)
         active = [row["version"] for row in list_strategies(self.store) if row["status"] == "active"]
