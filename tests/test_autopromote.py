@@ -1,0 +1,223 @@
+"""The unattended promotion engine must obey its gates, and default to doing nothing.
+
+This is the component that would change what strategy is LIVE without a human, so the
+tests are about refusals as much as about actions:
+
+  * absent policy -> `none` (wiring the cron cannot change live strategy by itself);
+  * a challenger that fails the evidence gate is never advanced;
+  * `active` is exclusive - promoting retires the incumbent rather than accumulating
+    claimants (eleven versions once claimed it, silently blocking all promotion);
+  * rollback needs enough settled trades on BOTH versions, fires at most once per
+    promotion, and records the numbers that justified it.
+"""
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import autopromote                      # noqa: E402
+import adopt                            # noqa: E402
+
+# A realistic live config: adopt() validates whatever it writes, so the fixture must be a
+# config the validator accepts rather than a minimal dict.
+LIVE_CONFIG = json.loads((ROOT / "state" / "config.json").read_text(encoding="utf-8"))
+from common import Store, digest       # noqa: E402
+from strategy_registry import (list_strategies, register,  # noqa: E402
+                               strategy_identity, strategy_key)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.store = Store(self.root)
+        self.config = json.loads(json.dumps(LIVE_CONFIG))
+        self.config.update({"strategy_version": "baseline-2",
+                            "challenger_min_samples": 2,
+                            "challenger_min_profit_factor": 1.2,
+                            "challenger_max_drawdown_ratio": 0.50})
+        live = Path(self.root) / "state" / "config.json"
+        live.parent.mkdir(parents=True, exist_ok=True)
+        live.write_text(json.dumps(self.config), encoding="utf-8")
+        self.live = live
+
+    def tearDown(self):
+        self.store.close()
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    # ---- helpers -------------------------------------------------------------
+    def add_version(self, version, status="shadow", policy=None):
+        return register(self.store, "baseline", version, "a" * 64, "market-2",
+                        digest(policy or {"v": version}), status)
+
+    def add_shadow_evidence(self, version, net_pnls, simulation_version=None):
+        """Shadow results that a score can be computed from."""
+        from strategy_registry import EVIDENCE_MODEL_VERSION
+        strategy = self.store.get("strategy", strategy_key("baseline", version))
+        expected = strategy_identity(strategy)
+        for index, pnl in enumerate(net_pnls):
+            self.store.put("shadow_result", "%s-%d" % (version, index),
+                           {"schema_version": 2, "shadow_id": "%s-%d" % (version, index),
+                            "strategy_id": "baseline", "strategy_version": version,
+                            "strategy_hash": expected,
+                            "simulation_version": simulation_version or EVIDENCE_MODEL_VERSION,
+                            "net_pnl": pnl}, immutable=True)
+
+    def stash_config(self, version, config=None):
+        """The precondition `adopt` creates in production: the superseded policy is kept."""
+        self.store.put("config_history", version,
+                       {"version": version, "config": config or self.config,
+                        "policy_hash": digest(config or self.config)})
+
+    def add_live_results(self, version, net_pnls):
+        strategy = self.store.get("strategy", strategy_key("baseline", version))
+        expected = strategy_identity(strategy)
+        for index, pnl in enumerate(net_pnls):
+            self.store.put("trade_result", "%s-live-%d" % (version, index),
+                           {"schema_version": 2, "strategy_hash": expected,
+                            "net_pnl": pnl, "closed_at": "2026-09-16T0%d:00:00+00:00" % index},
+                           immutable=True)
+
+
+class DefaultOffTests(Base):
+    def test_absent_policy_does_nothing(self):
+        self.add_version("baseline-2", "shadow")
+        self.add_shadow_evidence("baseline-2", [10, 10, 10, 10])
+        decision = autopromote.decide(self.store, self.config, {})
+        self.assertEqual(decision["action"], "none")
+        self.assertIn("disabled", decision["reason"])
+
+    def test_applying_a_none_decision_is_a_no_op(self):
+        result = autopromote.apply(self.store, {"action": "none"})
+        self.assertFalse(result["applied"])
+
+
+class ChallengerGateTests(Base):
+    def test_an_ineligible_challenger_is_not_advanced(self):
+        self.add_version("baseline-2", "shadow")
+        # Losing shadow results: the gate must refuse to advance it.
+        self.add_shadow_evidence("baseline-2", [-10] * 8)
+        decision = autopromote.decide(self.store, self.config, {"auto_promote_enabled": True})
+        self.assertEqual(decision["action"], "none")
+
+    def test_an_eligible_challenger_advances_to_canary(self):
+        self.add_version("baseline-2", "shadow")
+        self.add_shadow_evidence("baseline-2", [10, 10, 10, 10])
+        decision = autopromote.decide(self.store, self.config, {"auto_promote_enabled": True})
+        self.assertEqual(decision["action"], "promote_canary")
+        self.assertEqual(decision["version"], "baseline-2")
+
+    def test_evidence_from_the_wrong_model_version_does_not_count(self):
+        self.add_version("baseline-2", "shadow")
+        self.add_shadow_evidence("baseline-2", [10] * 8, simulation_version="execution-model-0")
+        decision = autopromote.decide(self.store, self.config, {"auto_promote_enabled": True})
+        self.assertEqual(decision["action"], "none",
+                         "stale evidence must not satisfy the gate")
+
+
+class ExclusivityTests(Base):
+    def test_registering_an_active_retires_the_predecessor(self):
+        self.add_version("baseline-1", "active")
+        self.add_version("baseline-2", "active")
+        active = [row["version"] for row in list_strategies(self.store) if row["status"] == "active"]
+        self.assertEqual(active, ["baseline-2"],
+                         "`active` is an exclusive slot; claimants must not accumulate")
+
+    def test_an_eligible_canary_replaces_the_incumbent(self):
+        self.add_version("baseline-1", "active")
+        self.add_version("baseline-2", "canary")
+        self.add_shadow_evidence("baseline-2", [10, 10, 10, 10])
+        decision = autopromote.decide(self.store, self.config, {"auto_promote_enabled": True})
+        self.assertEqual(decision["action"], "promote_active")
+        self.assertEqual(decision["retire"], "baseline-1")
+
+    def test_applying_an_active_promotion_leaves_exactly_one_active(self):
+        self.add_version("baseline-1", "active")
+        self.add_version("baseline-2", "canary")
+        self.add_shadow_evidence("baseline-2", [10, 10, 10, 10])
+        decision = autopromote.decide(self.store, self.config, {"auto_promote_enabled": True})
+        autopromote.apply(self.store, decision)
+        active = [row["version"] for row in list_strategies(self.store) if row["status"] == "active"]
+        self.assertEqual(active, ["baseline-2"])
+
+
+class RollbackTests(Base):
+    def policy(self, **overrides):
+        value = {"auto_promote_enabled": True, "rollback_min_samples": 3,
+                 "rollback_margin_usdt": 0.02}
+        value.update(overrides)
+        return value
+
+    def test_no_rollback_without_enough_settled_trades(self):
+        self.add_version("baseline-1", "retired")
+        self.add_version("baseline-2", "active")
+        self.add_live_results("baseline-1", [0.10, 0.10, 0.10])
+        self.add_live_results("baseline-2", [-0.20, -0.20])          # only two
+        decision = autopromote.decide(self.store, self.config, self.policy())
+        self.assertEqual(decision["action"], "none")
+
+    def test_rollback_when_the_incumbent_is_worse_than_the_version_it_replaced(self):
+        self.add_version("baseline-1", "retired")
+        self.add_version("baseline-2", "active")
+        self.add_live_results("baseline-1", [0.10, 0.12, 0.11])
+        self.add_live_results("baseline-2", [-0.20, -0.18, -0.22])
+        decision = autopromote.decide(self.store, self.config, self.policy())
+        self.assertEqual(decision["action"], "rollback")
+        self.assertEqual(decision["incumbent"]["version"], "baseline-2")
+        self.assertEqual(decision["baseline"]["version"], "baseline-1")
+
+    def test_no_rollback_when_the_difference_is_within_the_margin(self):
+        self.add_version("baseline-1", "retired")
+        self.add_version("baseline-2", "active")
+        self.add_live_results("baseline-1", [0.100, 0.100, 0.100])
+        self.add_live_results("baseline-2", [0.095, 0.095, 0.095])   # 0.005 worse < 0.02
+        decision = autopromote.decide(self.store, self.config, self.policy())
+        self.assertNotEqual(decision["action"], "rollback")
+
+    def test_applying_a_rollback_restores_the_previous_version_and_records_it(self):
+        self.add_version("baseline-1", "retired")
+        self.add_version("baseline-2", "active")
+        self.add_live_results("baseline-1", [0.10, 0.12, 0.11])
+        self.add_live_results("baseline-2", [-0.20, -0.18, -0.22])
+        self.add_shadow_evidence("baseline-1", [10, 10, 10, 10])
+        self.stash_config("baseline-1")
+        decision = autopromote.decide(self.store, self.config, self.policy())
+        result = autopromote.apply(self.store, decision, config=self.config)
+        self.assertTrue(result["applied"])
+        # Append-only: the reverted policy is adopted under a NEW version, and the live
+        # config's values are back to baseline-1's.
+        recovered = json.loads(self.live.read_text(encoding="utf-8"))
+        self.assertEqual(recovered["strategy_version"], result["adopted"])
+        self.assertEqual(recovered["rr_min_medium"], self.config["rr_min_medium"])
+        active = [row["version"] for row in list_strategies(self.store) if row["status"] == "active"]
+        self.assertEqual(active, [result["adopted"]])
+        events = [e for e in self.store.events(kind="strategy_rollback")]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["payload"]["from"], "baseline-2")
+
+    def test_a_version_is_never_rolled_back_twice(self):
+        self.add_version("baseline-1", "retired")
+        self.add_version("baseline-2", "active")
+        self.add_live_results("baseline-1", [0.10, 0.12, 0.11])
+        self.add_live_results("baseline-2", [-0.20, -0.18, -0.22])
+        self.add_shadow_evidence("baseline-1", [10, 10, 10, 10])
+        self.stash_config("baseline-1")
+        autopromote.apply(self.store, autopromote.decide(self.store, self.config, self.policy()),
+                          config=self.config)
+        self.config = json.loads(self.live.read_text(encoding="utf-8"))
+        # Put the worse version back in charge; the rollback marker must stop a second
+        # reversal of the same promotion, or the two versions would oscillate forever.
+        self.store.put("strategy_status", strategy_key("baseline", "baseline-1"),
+                       {"status": "retired", "updated_at": "2026-09-16T00:00:00+00:00"})
+        self.store.put("strategy_status", strategy_key("baseline", "baseline-2"),
+                       {"status": "active", "updated_at": "2026-09-16T00:00:00+00:00"})
+        decision = autopromote.decide(self.store, self.config, self.policy())
+        self.assertNotEqual(decision["action"], "rollback")
+
+
+if __name__ == "__main__":
+    unittest.main()

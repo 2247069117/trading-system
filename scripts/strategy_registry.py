@@ -37,6 +37,24 @@ def register(store, strategy_id, version, prompt_hash, feature_version, policy_h
     value = {"schema_version": 2, "strategy_id": strategy_id, "version": version,
              "prompt_hash": prompt_hash, "feature_version": feature_version,
              "policy_hash": policy_hash, "registered_at": utcnow()}
+    # `active` is an exclusive slot, not a badge for every version ever deployed. Promotion
+    # checks "retire the current active before activating", so if a version bump merely
+    # registered a new active without retiring its predecessor the slot would accumulate
+    # claimants and NO strategy could ever be activated again. Observed live: eleven
+    # versions all reported `active` since 2026-09-05, which silently blocked the whole
+    # promotion path. Retire the predecessor here so the invariant holds by construction.
+    if status == "active":
+        for row in store.all("strategy"):
+            if row.get("strategy_id") != strategy_id or row.get("version") == version:
+                continue
+            other = strategy_key(row["strategy_id"], row["version"])
+            if (store.get("strategy_status", other) or {}).get("status") == "active":
+                store.put("strategy_status", other,
+                          {"status": "retired", "updated_at": utcnow(),
+                           "operator": "superseded by " + version})
+                store.event("strategy_retired", {"strategy_id": strategy_id,
+                                                 "version": row["version"],
+                                                 "operator": "superseded by " + version})
     if existing:
         # registered_at changes on each call and is not part of the immutable identity.
         if any(existing.get(field) != value[field] for field in IDENTITY_FIELDS):

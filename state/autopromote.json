@@ -1,0 +1,12 @@
+{
+  "auto_promote_enabled": false,
+  "execute": false,
+  "rollback_min_samples": 5,
+  "rollback_margin_usdt": 0.02,
+  "_readme": [
+    "auto_promote_enabled: 缺席或 false = 整个闭环关闭（monitor 直接静默退出，连注册表都不读）",
+    "execute: false = 只报告不落地；true = 决定引擎的动作会被真正执行（写 config.json + 注册新版本）",
+    "rollback_min_samples: 现任与新版本各自需要的已结算笔数，才会触发回滚比较",
+    "rollback_margin_usdt: 现任平均每笔净额比被替换版本差多少才回滚（避免噪声抖动）"
+  ]
+}
