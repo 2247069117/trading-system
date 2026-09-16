@@ -18,6 +18,7 @@ state/health.json
 state/emergency_votes.json
 state/snapshots/
 state/analytics/
+runtime/candle_cache/
 .venv/
 .env
 .env.*
