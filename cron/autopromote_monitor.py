@@ -57,13 +57,25 @@ def main():
     if not value.get("auto_promote_enabled"):
         return 0                                   # not opted in: nothing to say
     execute = bool(value.get("execute"))
+    # Mint missing evidence BEFORE deciding. `replay_candidate` is reachable only from the
+    # strategist CLI, so without this a staged challenger sits at the score gate with
+    # sample_size 0: `decide` returns `none` every tick, every run exits 0, and the loop
+    # looks perfectly healthy while never promoting anything. Bounded to one candidate per
+    # tick because a full replay is minutes of work.
+    prepared, prep_error = run(["prepare", "--limit", "1"])
     decision, error = run(["decide"])
     if error or not decision:
         print("⚠️ 策略自动晋升检查失败: " + str(error))
         return 1
     action = decision.get("action")
     if action == "none":
-        return 0                                   # the quiet path: zero output, zero cost
+        # Evidence generation is progress worth one line (it happens once per candidate),
+        # but a decision of `none` must stay silent or the job spams a refusal every tick.
+        for row in (prepared or {}).get("prepared", []):
+            print("🔬 已为候选 %s 生成回放证据：%s → %s 条（门槛通过=%s）"
+                  % (row.get("version"), row.get("evidence_before"),
+                     row.get("shadow_results"), row.get("eligible")))
+        return 0
     label = {"promote_canary": "晋升到 canary",
              "promote_active": "晋升到 active（替换现任）",
              "rollback": "回滚"}.get(action, action)
@@ -86,7 +98,7 @@ def main():
         detail.append("· 状态 → %s" % applied["status"])
     if applied.get("detail"):
         detail.append("· 依据: %s" % applied["detail"])
-    print("�� 策略已自动%s\n%s" % (label, "\n".join(detail)))
+    print("🚀 策略已自动%s\n%s" % (label, "\n".join(detail)))
     return 0
 
 

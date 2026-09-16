@@ -67,16 +67,29 @@ class Base(unittest.TestCase):
                             "simulation_version": simulation_version or EVIDENCE_MODEL_VERSION,
                             "net_pnl": pnl}, immutable=True)
 
-    def approve(self, version, candidate_id=None):
-        """Stage + a bound second-model pass: the precondition promotion now requires."""
+    def stage(self, version, candidate_id=None, policy_hash=None):
+        """Register a staged candidate, as `strategist.py stage` does."""
         candidate = candidate_id or (version + "-cid").ljust(32, "0")
         self.store.put("candidate_stage", candidate,
                        {"candidate_id": candidate, "version": version,
-                        "policy_hash": "h" * 64, "at": "2026-09-16T00:00:00+00:00"})
-        self.store.put("strategy_review", candidate,
-                       {"candidate_id": candidate, "verdict": "pass",
-                        "policy_hash": "h" * 64, "reviewer": "other-model",
+                        "strategy_id": self.config.get("strategy_id", "baseline"),
+                        "policy_hash": policy_hash or "h" * 64,
+                        "config_path": str(self.config.get("_path") or ""),
                         "at": "2026-09-16T00:00:00+00:00"})
+        return candidate
+
+    def review(self, candidate_id, verdict, policy_hash=None):
+        """Record a second-model verdict, as `strategist.py review --verdict` does."""
+        self.store.put("strategy_review", candidate_id,
+                       {"candidate_id": candidate_id, "verdict": verdict,
+                        "policy_hash": policy_hash or "h" * 64, "reviewer": "other-model",
+                        "at": "2026-09-16T00:00:00+00:00"})
+        return candidate_id
+
+    def approve(self, version, candidate_id=None):
+        """Stage + a bound second-model pass: the precondition promotion now requires."""
+        candidate = self.stage(version, candidate_id)
+        self.review(candidate, "pass")
         return candidate
 
     def stash_config(self, version, config=None):
@@ -132,20 +145,77 @@ class ChallengerGateTests(Base):
                          "stale evidence must not satisfy the gate")
 
 
+class PrepareEvidenceTests(Base):
+    """A staged candidate must get its OWN evidence, or the loop stalls invisibly."""
+
+    def test_prepare_does_nothing_while_auto_promotion_is_off(self):
+        self.add_version("baseline-2", "shadow")
+        self.stage("baseline-2")
+        result = autopromote.prepare(self.store, self.config, {})
+        self.assertEqual(result["prepared"], [])
+        self.assertIn("disabled", result["reason"])
+
+    def test_a_candidate_that_is_already_decided_is_skipped(self):
+        self.add_version("baseline-2", "active")
+        self.stage("baseline-2")
+        result = autopromote.prepare(self.store, self.config,
+                                     {"auto_promote_enabled": True}, limit=5)
+        self.assertEqual(result["prepared"], [])
+        self.assertEqual(result["skipped"][0]["reason"], "already decided")
+
+    def test_a_candidate_with_enough_evidence_is_not_replayed_again(self):
+        self.add_version("baseline-2", "shadow")
+        self.add_shadow_evidence("baseline-2", [10, 10, 10, 10])
+        self.stage("baseline-2")
+        result = autopromote.prepare(self.store, self.config,
+                                     {"auto_promote_enabled": True}, limit=5)
+        self.assertEqual(result["prepared"], [],
+                         "replaying a candidate that already cleared the sample gate is waste")
+        self.assertEqual(result["skipped"][0]["reason"], "already has enough evidence")
+
+    def test_missing_evidence_is_generated_for_a_staged_shadow(self):
+        calls = []
+        original = autopromote.replay_candidate
+
+        def fake(store, config, candidate_id, horizon=None):
+            calls.append(candidate_id)
+            return {"shadow_results": 1620, "report": {"eligible": False}}
+
+        autopromote.replay_candidate = fake
+        try:
+            self.add_version("baseline-2", "shadow")
+            candidate = self.stage("baseline-2")
+            result = autopromote.prepare(self.store, self.config,
+                                         {"auto_promote_enabled": True}, limit=1)
+        finally:
+            autopromote.replay_candidate = original
+        self.assertEqual(calls, [candidate])
+        self.assertEqual(result["prepared"][0]["version"], "baseline-2")
+        self.assertEqual(result["prepared"][0]["shadow_results"], 1620)
+        self.assertFalse(result["prepared"][0]["eligible"],
+                         "generating evidence must not imply the candidate passed")
+
+    def test_the_limit_is_respected(self):
+        for version in ("baseline-2", "baseline-3"):
+            self.add_version(version, "shadow")
+            self.stage(version)
+        calls = []
+        original = autopromote.replay_candidate
+        autopromote.replay_candidate = lambda *a, **k: (calls.append(a[2]),
+                                                        {"shadow_results": 1, "report": {}})[1]
+        try:
+            autopromote.prepare(self.store, self.config,
+                                {"auto_promote_enabled": True}, limit=1)
+        finally:
+            autopromote.replay_candidate = original
+        self.assertEqual(len(calls), 1, "a full replay is minutes of work; bound the tick")
+
+
 class ReviewGateTests(Base):
     """A model must not have sole authority: a second model clears the revision first."""
 
     def stage(self, version, candidate_id="c" * 32, policy_hash=None):
-        self.store.put("candidate_stage", candidate_id,
-                       {"candidate_id": candidate_id, "version": version,
-                        "policy_hash": policy_hash or "h" * 64, "at": "2026-09-16T00:00:00+00:00"})
-        return candidate_id
-
-    def review(self, candidate_id, verdict, policy_hash=None):
-        self.store.put("strategy_review", candidate_id,
-                       {"candidate_id": candidate_id, "verdict": verdict,
-                        "policy_hash": policy_hash or "h" * 64, "reviewer": "other-model",
-                        "at": "2026-09-16T00:00:00+00:00"})
+        return Base.stage(self, version, candidate_id, policy_hash)
 
     def test_an_eligible_challenger_without_a_review_is_not_advanced(self):
         self.add_version("baseline-2", "shadow")

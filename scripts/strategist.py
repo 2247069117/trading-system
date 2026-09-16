@@ -21,7 +21,7 @@ from pathlib import Path
 from analytics import summarize
 from common import (ROOT, Store, canonical, digest, load_config, read_json, save_json,
                     utcnow, validate_config)
-from replay import replay as run_replay
+from replay import policy_horizon, replay as run_replay
 from schema import validate
 from strategy_registry import list_strategies, register, score
 from supervisor import active_prompt_hash, archive_inbox
@@ -355,7 +355,23 @@ def record_review(store, config, candidate_id, verdict, reviewer, reason=""):
     return value
 
 
-def replay_candidate(store, config, candidate_id, horizon=16):
+def replay_candidate(store, config, candidate_id, horizon=None):
+    """Generate a challenger's OWN evidence at the horizon the live policy actually uses.
+
+    Two failure modes meet here, and both produce evidence that looks valid:
+
+    1. `horizon=16` was hardcoded, which at the 900s scan cadence is 4.0 HOURS while the
+       policy holds for `close_at_hours=48`. The short window truncated most trades and
+       reported the truncation as the candidate's outcome - and it was the FLATTERING
+       direction, so the candidate got a score the live system would never reproduce.
+    2. Worse, the short window was undetectable downstream: `run_replay` stamps
+       `EVIDENCE_MODEL_VERSION` whatever horizon it is given, and `score()` filters on
+       that stamp (plus the strategy hash) rather than on `horizon_points`. So a 4-hour
+       run is indistinguishable from a 48-hour one to the gate that decides promotions.
+
+    1 is fixed by deriving the default; 2 is fixed by REFUSING a mismatched explicit
+    window here, at the only place that mints challenger evidence.
+    """
     load_candidate(store, candidate_id)
     staged = store.get("candidate_stage", candidate_id)
     if not staged:
@@ -363,6 +379,15 @@ def replay_candidate(store, config, candidate_id, horizon=16):
     derived = read_json(staged["config_path"])
     if digest(derived) != staged["policy_hash"]:
         raise ValueError("candidate config no longer matches the staged policy")
+    expected = policy_horizon(derived)
+    if horizon is None:
+        horizon = expected
+    elif horizon != expected:
+        raise ValueError(
+            "candidate evidence must be generated at the policy horizon (%d points); got %d. "
+            "A shorter window flatters the strategy and the score gate cannot detect it, "
+            "because it filters on simulation_version rather than on horizon_points."
+            % (expected, horizon))
     results = run_replay(store, derived["strategy_id"], staged["version"],
                          derived["feature_version"], horizon, derived)
     return {"candidate_id": candidate_id, "version": staged["version"],
@@ -379,7 +404,8 @@ def main():
                                             "stage", "replay"])
     parser.add_argument("argument", nargs="?", help="candidate id or JSON path")
     parser.add_argument("--version", help="challenger version for stage")
-    parser.add_argument("--horizon", type=int, default=16)
+    parser.add_argument("--horizon", type=int, default=None,
+                        help="lookahead in snapshots; default derives from policy close_at_hours")
     parser.add_argument("--force", action="store_true", help="wake even if already run today")
     parser.add_argument("--verdict", choices=["pass", "reject"], help="review verdict to record")
     parser.add_argument("--reviewer", help="who reviewed (model/provider identity)")

@@ -30,9 +30,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from adopt import adopt, rollback_config
+from strategist import replay_candidate
 from common import ROOT, Store, canonical, digest, load_config, save_json, utcnow
-from strategy_registry import (EVIDENCE_MODEL_VERSION, list_strategies, promote, retire,
-                               score, strategy_identity, strategy_key)
+from strategy_registry import (EVIDENCE_MODEL_VERSION, current_status, list_strategies,
+                               promote, retire, score, strategy_identity, strategy_key)
 
 
 def _live_results(store, strategy):
@@ -231,18 +232,78 @@ def policy():
     return read_json(path) or {}
 
 
+def prepare(store, config, policy=None, limit=1):
+    """Mint the evidence a staged candidate needs before it can be scored at all.
+
+    Nothing else in the system produces this. `replay_candidate` is reachable only from the
+    strategist CLI, so a freshly staged challenger sits at the score gate with `sample_size
+    0` forever: `decide()` returns `none`, every run exits 0, and the loop looks healthy
+    while never promoting anything. That is the same failure shape this project keeps
+    finding - a chain that appears complete because each component exits successfully.
+
+    Deterministic and model-free: it calls the existing replay at the POLICY horizon and
+    reports what it added. Bounded by `limit`, because a full replay is minutes of work and
+    a candidate does not become more correct by being replayed twice in one tick.
+    """
+    policy = policy or {}
+    if not policy.get("auto_promote_enabled", False):
+        return {"schema_version": 1, "generated_at": utcnow(), "prepared": [],
+                "reason": "auto promotion is disabled (absent = off)"}
+    min_samples = int(config.get("challenger_min_samples", 50))
+    prepared, skipped = [], []
+    for staged in sorted(store.all("candidate_stage"), key=lambda item: item.get("version", "")):
+        if len(prepared) >= limit:
+            skipped.append({"version": staged.get("version"), "reason": "limit reached"})
+            continue
+        version = staged.get("version")
+        key = strategy_key(staged.get("strategy_id", ""), version)
+        strategy = store.get("strategy", key)
+        if not strategy:
+            skipped.append({"version": version, "reason": "not registered"})
+            continue
+        # The status lives in its own record; reading it off the strategy row yields None and
+        # would classify every candidate as already decided.
+        status = current_status(store, key)
+        if status not in ("shadow", "canary"):
+            skipped.append({"version": version, "status": status, "reason": "already decided"})
+            continue
+        try:
+            report = score(store, None, strategy["strategy_id"], version, min_samples,
+                           config.get("challenger_min_profit_factor", 1.2),
+                           config.get("challenger_max_drawdown_ratio", .50))
+        except ValueError as exc:
+            skipped.append({"version": version, "reason": str(exc)})
+            continue
+        have = (report.get("stats") or {}).get("trades", 0)
+        if have >= min_samples:
+            skipped.append({"version": version, "evidence": have,
+                            "reason": "already has enough evidence"})
+            continue
+        result = replay_candidate(store, config, staged["candidate_id"])
+        prepared.append({"version": version, "candidate_id": staged["candidate_id"],
+                         "evidence_before": have,
+                         "shadow_results": result.get("shadow_results"),
+                         "eligible": (result.get("report") or {}).get("eligible")})
+    return {"schema_version": 1, "generated_at": utcnow(), "prepared": prepared,
+            "skipped": skipped}
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["decide", "run", "status"])
+    parser.add_argument("command", choices=["decide", "run", "status", "prepare"])
     parser.add_argument("--execute", action="store_true",
                         help="apply the decision (default: dry-run, report only)")
     parser.add_argument("--output", default=str(ROOT / "state" / "analytics" / "autopromote.json"))
+    parser.add_argument("--limit", type=int, default=1,
+                        help="how many candidates to replay evidence for in one tick")
     args = parser.parse_args()
     config = load_config()
     store = Store(ROOT)
     try:
         if args.command == "status":
             value = {"strategies": list_strategies(store), "policy": policy()}
+        elif args.command == "prepare":
+            value = prepare(store, config, policy(), limit=args.limit)
         else:
             value = run(store, config, policy(), execute=args.execute)
             if args.command == "run":
