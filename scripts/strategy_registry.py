@@ -9,7 +9,13 @@ from pathlib import Path
 from common import ROOT, Store, canonical, digest, load_config, save_json, utcnow
 
 STATUSES = {"shadow", "canary", "active", "retired"}
-EVIDENCE_MODEL_VERSION = "execution-model-4"  # 4: replay window follows policy holding period
+EVIDENCE_MODEL_VERSION = "execution-model-5"  # 5: replay reads exit geometry + entry standard from policy
+# 4: replay window follows policy holding period.
+# 5: the rig stopped being blind to the knobs it scores. `_candidate` used to hardcode
+#    risk=1.5*ATR / tp1=2.5R / tp2=3.5R and ignored `rr_min_*` entirely, so lowering
+#    `rr_min_medium` 2.5 -> 1.5 left all 2053 shadow results byte-identical and every
+#    candidate scored exactly like the incumbent. Under model 4 no candidate could ever
+#    clear the gate; the version bump is what retires that poisoned evidence.
 # The immutable identity of a strategy version. registered_at is metadata only.
 IDENTITY_FIELDS = ("schema_version", "strategy_id", "version", "prompt_hash",
                    "feature_version", "policy_hash")

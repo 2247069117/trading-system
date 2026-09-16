@@ -268,6 +268,24 @@ def validate_config(config):
         if cap is not None and cap > config["max_risk_pct"]:
             raise ValueError("invalid config: risk_cap_%s (%.4f) exceeds max_risk_pct (%.4f)"
                              % (grade, cap, config["max_risk_pct"]))
+    # The exit geometry the replay rig simulates. These were literals inside
+    # `replay._candidate` while every one of them was reachable as policy - which made
+    # the rig blind to the knobs it scored (see EVIDENCE_MODEL_VERSION 5). Bounds are
+    # wide but real: a sub-ATR stop is inside ordinary noise, and a target beyond ~10R
+    # is not a plan, it is a hope.
+    for key, low, high in (("stop_atr_mult", 0.1, 5.0), ("tp1_r_mult", 0.5, 10.0),
+                           ("tp2_r_mult", 0.5, 15.0)):
+        if key not in config:
+            continue                          # absent -> replay's historical default
+        value = config[key]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                or not math.isfinite(value) or not low <= value <= high:
+            raise ValueError("invalid config: %s must be within %.4f..%.4f" % (key, low, high))
+    # An inverted ladder makes tp2 unreachable by construction: `_advance_simulation`
+    # tests tp2 before tp1, so tp2 < tp1 would silently collapse every exit to tp2.
+    if config.get("tp2_r_mult") is not None and config.get("tp1_r_mult") is not None \
+            and config["tp2_r_mult"] < config["tp1_r_mult"]:
+        raise ValueError("invalid config: tp2_r_mult must be >= tp1_r_mult")
     if config["mode"] == "live" and os.environ.get("TRADING_ENABLE_LIVE") != "YES":
         raise ValueError("live mode also requires TRADING_ENABLE_LIVE=YES")
     return config

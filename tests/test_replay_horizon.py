@@ -63,7 +63,11 @@ class EvidenceVersionTests(unittest.TestCase):
 
     def test_the_evidence_model_version_encodes_the_window_rule(self):
         from strategy_registry import EVIDENCE_MODEL_VERSION
-        self.assertEqual(EVIDENCE_MODEL_VERSION, "execution-model-4")
+        # 5 supersedes 4: the rig now reads the exit geometry and the entry standard
+        # from policy. Model 4's evidence was poisoned for a second reason besides the
+        # window - `_candidate` hardcoded the geometry, so no candidate that moved
+        # `rr_min_*` could produce different evidence. See strategy_registry.py.
+        self.assertEqual(EVIDENCE_MODEL_VERSION, "execution-model-5")
 
     def test_the_registry_filters_evidence_by_model_version(self):
         # `_strategy_evidence` keeps only records whose simulation_version matches, and

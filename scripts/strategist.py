@@ -52,6 +52,15 @@ TUNABLE = {
     "rr_min_strong": ("number", 0.5, 10.0),
     "rr_min_medium": ("number", 0.5, 10.0),
     "rr_min_weak": ("number", 0.5, 10.0),
+    # The exit geometry the replay rig simulates. These were literals in `replay.py`
+    # (1.5*ATR stop, 2.5R/3.5R targets) while the rig scored candidates built from them,
+    # so a proposal that moved `rr_min_medium` was simulated with the OLD geometry and
+    # produced evidence byte-identical to the incumbent's. Making the geometry policy is
+    # what lets a geometry proposal be verifiable at all; `tests/test_gate_reachability.py`
+    # fails if any of these stop being readable by `replay`.
+    "stop_atr_mult": ("number", 0.1, 5.0),
+    "tp1_r_mult": ("number", 0.5, 10.0),
+    "tp2_r_mult": ("number", 0.5, 15.0),
     "risk_cap_strong": ("number", 0.0001, 0.02),
     "risk_cap_medium": ("number", 0.0001, 0.02),
     "risk_cap_weak": ("number", 0.0001, 0.02),

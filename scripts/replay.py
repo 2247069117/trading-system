@@ -9,11 +9,94 @@ from collections import defaultdict
 import ratchet
 from common import ROOT, Store, canonical, digest, load_config, save_json, timestamp, utcnow
 from market import signal
-from risk_gate import estimated_trade_cost
+from risk_gate import estimated_trade_cost, rr_threshold
+from schema import calculate_rr
 from strategy_registry import EVIDENCE_MODEL_VERSION, strategy_identity, strategy_key
 
 
 SNAPSHOT_SECONDS = 900  # the observed scan cadence: one snapshot per 15 minutes
+
+# Exit geometry, in units of ATR and of R. These were literals inside `_candidate`
+# (risk=1.5*ATR, tp1=2.5R, tp2=3.5R) while `strategist.TUNABLE` exposed `rr_min_*`,
+# `risk_cap_*` and the holding clocks. The result was a rig that could not SEE the
+# knobs it was scoring: changing `rr_min_medium` 2.5 -> 1.5 left all 2053 shadow
+# results byte-identical, so every candidate scored exactly like the incumbent and the
+# promotion gate could never open - for ANY candidate, however sound. The numbers are
+# the historical ones, so evidence is reproducible; they are now policy, so changing
+# one changes the evidence.
+DEFAULT_GEOMETRY = {"stop_atr_mult": 1.5, "tp1_r_mult": 2.5, "tp2_r_mult": 3.5}
+
+
+def geometry(config):
+    """The exit geometry the rig simulates, read from policy.
+
+    Derived rather than written down so a candidate that proposes a different geometry
+    is actually simulated with it; that is the whole point of allowing it to propose.
+    """
+    value = dict(DEFAULT_GEOMETRY)
+    for key in value:
+        if (config or {}).get(key) is not None:
+            value[key] = float(config[key])
+    return value
+
+
+def _passes_entry_standard(candidate, config):
+    """Replay the LIVE entry standard, not just the signal template.
+
+    `_candidate` builds a mechanical trade from a signal; the live gate then refuses it
+    for reasons that are pure arithmetic (`rr_too_low`, `sl_too_tight`, `sl_inside_atr`)
+    and knowable at this point. Simulating trades the gate would have refused is how a
+    rig reports an `edge` that the live system can never harvest - measured 2026-09-14:
+    the mechanical arm showed gross +0.0498R while no such proposal could clear the
+    gate, and the 84 live proposals clustered at tp1_r p50=3.71 precisely BECAUSE the
+    2.5R standard rejected the rest. Only the arithmetic checks are replayed here: the
+    snapshot/regime freshness checks depend on runtime state, not on strategy, and
+    including them would make evidence a function of the clock.
+    """
+    if config is None:
+        return True
+    cost = (2 * config.get("taker_fee_pct", .0005) + config.get("expected_slippage_pct", .0005)
+            + config.get("expected_funding_pct", .0003))
+    proposal = {"entry_price": candidate["entry"], "stop_loss": candidate["stop"],
+                "tp1": candidate["tp1"], "tp2": candidate["tp2"],
+                "direction": candidate["direction"],
+                "signal_strength": candidate["signal_strength"]}
+    if calculate_rr(proposal, None, cost) < rr_threshold(config, candidate["signal_strength"]):
+        return False
+    entry, stop = float(candidate["entry"]), float(candidate["stop"])
+    if entry <= 0:
+        return False
+    friction_budget = config.get("max_friction_r", 0.10)
+    if friction_budget > 0 and abs(entry - stop) / entry < cost / friction_budget:
+        return False
+    return True
+
+
+def _candidate(snapshot, direction, condition, strategy_id, strategy_version,
+               feature_version, strategy_hash, config=None):
+    evidence = signal(snapshot, direction, condition)
+    if evidence["strength"] in ("none", "weak"):
+        return None
+    entry = float(snapshot["price"])
+    atr = float(snapshot["features"]["atr"])
+    if not math.isfinite(entry) or not math.isfinite(atr) or atr <= 0:
+        return None
+    geo = geometry(config)
+    risk = atr * geo["stop_atr_mult"]
+    stop = entry - risk if direction == "long" else entry + risk
+    tp1 = (entry + risk * geo["tp1_r_mult"] if direction == "long"
+           else entry - risk * geo["tp1_r_mult"])
+    tp2 = (entry + risk * geo["tp2_r_mult"] if direction == "long"
+           else entry - risk * geo["tp2_r_mult"])
+    value = {"symbol": snapshot["symbol"], "direction": direction, "condition": condition,
+             "signal_strength": evidence["strength"], "entry": entry, "stop": stop,
+             "tp1": tp1, "tp2": tp2, "created_at": snapshot["created_at"],
+             "snapshot_id": snapshot["snapshot_id"], "strategy_id": strategy_id, "strategy_version": strategy_version,
+             "feature_version": feature_version, "strategy_hash": strategy_hash,
+             "simulation_version": EVIDENCE_MODEL_VERSION}
+    if not _passes_entry_standard(value, config):
+        return None
+    return value
 
 
 def policy_horizon(config):
@@ -32,27 +115,6 @@ def policy_horizon(config):
     """
     hours = float(config.get("close_at_hours", 48))
     return max(2, int(math.ceil(hours * 3600 / SNAPSHOT_SECONDS)) + 2)
-
-
-def _candidate(snapshot, direction, condition, strategy_id, strategy_version,
-               feature_version, strategy_hash):
-    evidence = signal(snapshot, direction, condition)
-    if evidence["strength"] in ("none", "weak"):
-        return None
-    entry = float(snapshot["price"])
-    atr = float(snapshot["features"]["atr"])
-    if not math.isfinite(entry) or not math.isfinite(atr) or atr <= 0:
-        return None
-    risk = atr * 1.5
-    stop = entry - risk if direction == "long" else entry + risk
-    tp1 = entry + risk * 2.5 if direction == "long" else entry - risk * 2.5
-    tp2 = entry + risk * 3.5 if direction == "long" else entry - risk * 3.5
-    return {"symbol": snapshot["symbol"], "direction": direction, "condition": condition,
-            "signal_strength": evidence["strength"], "entry": entry, "stop": stop,
-            "tp1": tp1, "tp2": tp2, "created_at": snapshot["created_at"],
-            "snapshot_id": snapshot["snapshot_id"], "strategy_id": strategy_id, "strategy_version": strategy_version,
-            "feature_version": feature_version, "strategy_hash": strategy_hash,
-            "simulation_version": EVIDENCE_MODEL_VERSION}
 
 
 def _simulation_config(config=None):
@@ -247,7 +309,8 @@ def replay(store, strategy_id="baseline", strategy_version="challenger-1",
             for direction in ("long", "short"):
                 for condition in "ABC":
                     candidate = _candidate(current, direction, condition, strategy_id,
-                                           strategy_version, feature_version, strategy_hash)
+                                           strategy_version, feature_version, strategy_hash,
+                                           config)
                     if not candidate:
                         continue
                     result = _simulate(candidate, future, config)

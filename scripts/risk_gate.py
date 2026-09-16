@@ -80,6 +80,18 @@ def _strength_value(config, prefix, strength):
         raise ValueError("invalid %s_%s" % (prefix, strength))
 
 
+def rr_threshold(config, strength):
+    """The configured minimum net R:R for one signal grade.
+
+    Public so the offline rig reads the SAME entry standard the live gate enforces.
+    A rig holding its own copy of the threshold is a rig that can silently drift from
+    the gate it exists to predict - and it did: the rig never consulted this number at
+    all, so a candidate that lowered `rr_min_medium` produced evidence byte-identical
+    to the incumbent's and its score could never differ.
+    """
+    return _strength_value(config, "rr_min", strength)
+
+
 def evaluate(proposal, current_price=None, config=None, snapshot=None, regime=None, now=None):
     errors = []
     now = time.time() if now is None else now
@@ -130,7 +142,7 @@ def evaluate(proposal, current_price=None, config=None, snapshot=None, regime=No
         errors.append("sl_too_tight")
     # Current price is only a freshness check; R:R uses the immutable proposal entry.
     rr = calculate_rr(proposal, None, cost)
-    if rr < _strength_value(config, "rr_min", proposal["signal_strength"]):
+    if rr < rr_threshold(config, proposal["signal_strength"]):
         errors.append("rr_too_low")
     if snapshot is not None:
         if snapshot["symbol"] != proposal["symbol"]:
