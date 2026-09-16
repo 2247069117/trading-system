@@ -246,6 +246,28 @@ def validate_config(config):
             raise ValueError("invalid config: ratchet buffer_pct %.4f is below the modelled "
                              "round-trip cost %.4f, which would make every stage-1 exit a net "
                              "loss" % (value["buffer_pct"], round_trip))
+    # The entry standard and the per-grade risk caps. These were literal dicts inside
+    # `risk_gate.evaluate()`, so the two knobs a strategy advisor would most want --
+    # how far the target must sit, and how much risk each grade may take -- were the
+    # only ones it could not reach. Bounds are wide but real: they must permit a
+    # deliberate loosening (the measured problem is targets the market never reaches)
+    # while refusing values that are nonsense rather than merely aggressive.
+    for grade in ("strong", "medium", "weak"):
+        for prefix, low, high in (("rr_min", 0.5, 10.0), ("risk_cap", 0.0001, 0.02)):
+            key = "%s_%s" % (prefix, grade)
+            if key not in config:
+                continue                      # absent -> risk_gate's historical default
+            value = config[key]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                    or not math.isfinite(value) or not low <= value <= high:
+                raise ValueError("invalid config: %s must be within %.4f..%.4f" % (key, low, high))
+        # A per-grade risk cap above the hard ceiling is dead configuration: the gate
+        # takes min(max_risk_pct, cap), so the cap could never bind. Reject it instead
+        # of letting an advisor believe it raised the ceiling.
+        cap = config.get("risk_cap_" + grade)
+        if cap is not None and cap > config["max_risk_pct"]:
+            raise ValueError("invalid config: risk_cap_%s (%.4f) exceeds max_risk_pct (%.4f)"
+                             % (grade, cap, config["max_risk_pct"]))
     if config["mode"] == "live" and os.environ.get("TRADING_ENABLE_LIVE") != "YES":
         raise ValueError("live mode also requires TRADING_ENABLE_LIVE=YES")
     return config

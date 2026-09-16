@@ -45,6 +45,16 @@ TUNABLE = {
     "expected_slippage_pct": ("number", 0.0, 0.01),
     "expected_funding_pct": ("number", 0.0, 0.01),
     "max_friction_r": ("number", 0.01, 1.0),
+    # The entry standard and the per-grade risk caps. These were literal dicts inside
+    # risk_gate.evaluate() until they became policy, which made them the one part of the
+    # geometry a strategy advisor could not reach - while the measured problem (targets
+    # at 2.5R, MFE averaging 1.13R) sat exactly there. Bounds mirror common.validate_config.
+    "rr_min_strong": ("number", 0.5, 10.0),
+    "rr_min_medium": ("number", 0.5, 10.0),
+    "rr_min_weak": ("number", 0.5, 10.0),
+    "risk_cap_strong": ("number", 0.0001, 0.02),
+    "risk_cap_medium": ("number", 0.0001, 0.02),
+    "risk_cap_weak": ("number", 0.0001, 0.02),
     "challenger_min_samples": ("int", 1, 1000),
     "challenger_min_profit_factor": ("number", 0.5, 10.0),
     "challenger_max_drawdown_ratio": ("number", 0.05, 1.0),

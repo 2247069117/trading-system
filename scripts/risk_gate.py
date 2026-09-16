@@ -53,7 +53,34 @@ def instrument_valid(instrument, config):
             and instrument.get("ctValCcy") == instrument["instId"].split("-")[0])
 
 
-def evaluate(proposal, current_price=None, config=None, snapshot=None, now=None, regime=None):
+STRENGTHS = ("strong", "medium", "weak")
+
+# The entry standard and the risk caps used to be literal dicts inside `evaluate()`,
+# which meant the two things most likely to need to change over time - how far the
+# target must sit, and how much risk each signal grade may take - were the only knobs
+# a strategy advisor could not reach. They are configuration now, with the historical
+# values as defaults so nothing moves until someone changes them deliberately.
+DEFAULT_RR_MIN = {"strong": 2.0, "medium": 2.5, "weak": 3.0}
+DEFAULT_RISK_CAP = {"strong": .005, "medium": .003, "weak": .0015}
+
+
+def _strength_value(config, prefix, strength):
+    """Read `<prefix>_<strength>`, falling back to the historical default.
+
+    A flat key per grade (rather than a nested dict) so the advisor's `TUNABLE`
+    whitelist and the config validator can both reason about it as an ordinary number.
+    """
+    defaults = DEFAULT_RR_MIN if prefix == "rr_min" else DEFAULT_RISK_CAP
+    value = (config or {}).get("%s_%s" % (prefix, strength))
+    if value is None:
+        return defaults[strength]
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        raise ValueError("invalid %s_%s" % (prefix, strength))
+
+
+def evaluate(proposal, current_price=None, config=None, snapshot=None, regime=None, now=None):
     errors = []
     now = time.time() if now is None else now
     # The regime gate only scales risk and removes entry templates; it can never
@@ -73,7 +100,7 @@ def evaluate(proposal, current_price=None, config=None, snapshot=None, now=None,
         errors.append("symbol_not_allowed")
     if proposal["leverage"] > config["max_leverage"]:
         errors.append("leverage_exceeded")
-    risk_limit = (min(config["max_risk_pct"], {"strong": .005, "medium": .003, "weak": .0015}[proposal["signal_strength"]])
+    risk_limit = (min(config["max_risk_pct"], _strength_value(config, "risk_cap", proposal["signal_strength"]))
                   * view["risk_multiplier"])
     if proposal["risk_pct"] > risk_limit:
         errors.append("risk_budget_exceeded")
@@ -103,7 +130,7 @@ def evaluate(proposal, current_price=None, config=None, snapshot=None, now=None,
         errors.append("sl_too_tight")
     # Current price is only a freshness check; R:R uses the immutable proposal entry.
     rr = calculate_rr(proposal, None, cost)
-    if rr < {"strong": 2, "medium": 2.5, "weak": 3}[proposal["signal_strength"]]:
+    if rr < _strength_value(config, "rr_min", proposal["signal_strength"]):
         errors.append("rr_too_low")
     if snapshot is not None:
         if snapshot["symbol"] != proposal["symbol"]:

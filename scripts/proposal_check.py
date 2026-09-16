@@ -29,11 +29,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import ROOT, Store, canonical, load_config, read_json, timestamp
 from regime import gate_view
-from risk_gate import estimated_cost_fraction, evaluate
+from risk_gate import _strength_value, estimated_cost_fraction, evaluate
 from schema import PROPOSAL, validate
 
-STRENGTH_CAP = {"strong": .005, "medium": .003, "weak": .0015}
-RR_FLOOR = {"strong": 2.0, "medium": 2.5, "weak": 3.0}
+# No local tables here: the ceiling and the entry standard are read from the same
+# accessors `evaluate` uses. A private copy would print a limit the gate is not
+# enforcing the moment configuration changes - and it did: with `rr_min_medium`
+# configured to 1.2 this file still reported 2.5 from its own literal.
 
 
 def limits(proposal, config, snapshot, regime=None):
@@ -55,11 +57,11 @@ def limits(proposal, config, snapshot, regime=None):
     return {
         "cost_fraction": cost,
         # risk ceiling: the multiplier shrinks the ALLOWANCE, not just the position
-        "risk_limit": min(config["max_risk_pct"], STRENGTH_CAP.get(strength, .005)) * multiplier,
+        "risk_limit": min(config["max_risk_pct"], _strength_value(config, "risk_cap", strength)) * multiplier,
         "risk_multiplier": multiplier,
         "regime_state": view.get("state"),
         "regime_label": view.get("label"),
-        "rr_threshold": RR_FLOOR.get(strength),
+        "rr_threshold": _strength_value(config, "rr_min", strength),
         # stop floors: one from friction, one from volatility - the binding one wins
         "min_stop_distance_pct": cost / friction_budget if friction_budget > 0 else 0.0,
         "min_stop_distance_atr": atr,
