@@ -52,12 +52,29 @@ TUNABLE = {
     "rr_min_strong": ("number", 0.5, 10.0),
     "rr_min_medium": ("number", 0.5, 10.0),
     "rr_min_weak": ("number", 0.5, 10.0),
-    # The exit geometry the replay rig simulates. These were literals in `replay.py`
+    # The exit geometry, in ATR and R multiples. These were literals in `replay.py`
     # (1.5*ATR stop, 2.5R/3.5R targets) while the rig scored candidates built from them,
     # so a proposal that moved `rr_min_medium` was simulated with the OLD geometry and
-    # produced evidence byte-identical to the incumbent's. Making the geometry policy is
-    # what lets a geometry proposal be verifiable at all; `tests/test_gate_reachability.py`
-    # fails if any of these stop being readable by `replay`.
+    # produced evidence byte-identical to the incumbent's.
+    #
+    # Since route B they are not merely the rig's constants: `common.derived_levels`
+    # derives the LIVE stop and targets from them, and `risk_gate` refuses any proposal
+    # carrying other levels (`geometry_off_policy`). Changing one now moves both the
+    # simulation and the traded orders, which is what makes a geometry proposal
+    # verifiable; before that, a candidate could move the rig while live take-profits
+    # still came from whatever the proposer wrote (settled trades ran tp1_r 2.70-6.52
+    # against a 2.5 default) and the reviewer rejected it for simulating a system nobody
+    # trades. The stop is the MAX of `stop_atr_mult * ATR` and the friction floor
+    # `cost / max_friction_r`, so on a low-volatility symbol (BTC at 1.5*ATR = 0.56%
+    # against a 1.80% floor) the floor wins and `stop_atr_mult` stops binding.
+    #
+    # Two constraints bite together and a proposal must respect both: `tp2_r_mult >=
+    # tp1_r_mult` (an inverted ladder collapses every exit to tp2), and `tp1_r_mult` must
+    # clear `rr_min_<grade>` at the friction floor with room to spare - `net_rr` is
+    # strictly below the gross multiple, so equality admits nothing and
+    # `common.validate_config` rejects the pair outright.
+    # `tests/test_gate_reachability.py` fails if any of these stop being readable by
+    # `replay`; `tests/test_geometry_is_policy.py` pins the rest.
     "stop_atr_mult": ("number", 0.1, 5.0),
     "tp1_r_mult": ("number", 0.5, 10.0),
     "tp2_r_mult": ("number", 0.5, 15.0),

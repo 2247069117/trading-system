@@ -370,11 +370,14 @@ def validate_config(config):
         if cap is not None and cap > config["max_risk_pct"]:
             raise ValueError("invalid config: risk_cap_%s (%.4f) exceeds max_risk_pct (%.4f)"
                              % (grade, cap, config["max_risk_pct"]))
-    # The exit geometry the replay rig simulates. These were literals inside
+    # The exit geometry, in ATR and R multiples. These were literals inside
     # `replay._candidate` while every one of them was reachable as policy - which made
-    # the rig blind to the knobs it scored (see EVIDENCE_MODEL_VERSION 5). Bounds are
-    # wide but real: a sub-ATR stop is inside ordinary noise, and a target beyond ~10R
-    # is not a plan, it is a hope.
+    # the rig blind to the knobs it scored (see EVIDENCE_MODEL_VERSION 5). Since route B
+    # they are not only the rig's inputs: `derived_levels` derives the LIVE stop and
+    # targets from them and `risk_gate` refuses any proposal carrying other levels, so a
+    # change here moves the simulated evidence AND the traded orders. Bounds are wide but
+    # real: a sub-ATR stop is inside ordinary noise, and a target beyond ~10R is not a
+    # plan, it is a hope.
     for key, low, high in (("stop_atr_mult", 0.1, 5.0), ("tp1_r_mult", 0.5, 10.0),
                            ("tp2_r_mult", 0.5, 15.0)):
         if key not in config:
