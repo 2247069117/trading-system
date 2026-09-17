@@ -17,7 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
 sys.path.insert(0, str(Path(__file__).parent))
-from common import Store, digest
+from common import Store, derived_levels, digest
 from executor import Engine
 from risk_gate import estimated_cost_fraction
 from strategy_registry import register
@@ -40,12 +40,25 @@ def features():
             "volume_4h_ratio": 2.0, "lower_wick_ratio": 2.0, "upper_wick_ratio": 1.0}
 
 
-def proposal(**overrides):
+def proposal(config=None, **overrides):
+    """A proposal carrying the levels POLICY derives, not free-hand ones.
+
+    Route B: the gate refuses any geometry other than `common.derived_levels`, so a
+    fixture with hand-picked prices would be rejected as `geometry_off_policy` before it
+    could ever reach the recording path these tests exercise. The levels are derived from
+    the SAME config the gate will use - deriving them from an inlined copy of the policy
+    is the drift this whole route exists to remove, and it failed here first: a fixture
+    carrying tp1_r_mult=3.0 against a test config that fell back to the historical 2.5 was
+    refused before it reached the recorder.
+    """
+    entry, atr = 100.0, features()["atr"]
+    levels = derived_levels(entry, atr, "long", config or base_config(max_spread_pct=.002))
     value = {"schema_version": 2, "proposal_id": "a" * 32,
              "snapshot_id": "b" * 32,
              "strategy_version": VERSION, "condition": "A", "symbol": SYMBOL,
-             "direction": "long", "entry_price": 100.0, "stop_loss": 95.0,
-             "tp1": 115.0, "tp2": 125.0, "leverage": 1, "risk_pct": 0.001,
+             "direction": "long", "entry_price": entry,
+             "stop_loss": levels["stop_loss"], "tp1": levels["tp1"], "tp2": levels["tp2"],
+             "leverage": 1, "risk_pct": 0.001,
              "signal_strength": "strong", "supporting_evidence": ["rsi_1h 35 < 40"],
              "counter_evidence": ["1h trend still down"],
              "created_at": time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())}
@@ -114,7 +127,7 @@ class EntryQuoteRecordingTests(unittest.TestCase):
 
     def run_start(self, p=None, exchange=None, snapshot=None):
         exchange = exchange or RecordingExchange()
-        p = p or proposal()
+        p = p or proposal(self.config)
         record = {"proposal": p, "state": "approved", "hash": digest(p),
                   "approved_at": time.time(), "policy_hash": digest(self.config),
                   "strategy_id": STRATEGY_ID, "strategy_version": VERSION}

@@ -182,6 +182,108 @@ class Store:
         self.db.close()
 
 
+def derived_stop_distance(entry, atr, config):
+    """The stop distance, in price units, that policy alone determines.
+
+    Route B: the live order geometry is DERIVED from policy rather than left to the
+    proposer, so the replay rig and the live gate finally simulate the same object.
+    Before this, `tp1_r_mult`/`stop_atr_mult` were read ONLY by `replay.py` while live
+    take-profits came from whatever the proposer wrote (`executor.py` reads
+    `proposal["tp1"]`), and the two had drifted far apart: settled trades ran
+    tp1_r 2.70-6.52 against a policy default of 2.5, so every geometry knob a candidate
+    could reach moved the RIG and not the strategy - the reviewer rejected baseline-14
+    for exactly that ("只改了模拟器常量").
+
+    Two floors compete and the binding one wins:
+
+      * volatility - `stop_atr_mult * atr`, the historical geometry; a stop nearer than
+        one ATR is inside ordinary noise (`sl_inside_atr`).
+      * friction - `cost / max_friction_r`, because position size follows a fixed risk
+        budget, so a stop close to entry buys a LARGER position and pays proportionally
+        more of R in costs (`sl_too_tight`).
+
+    The friction floor is what keeps a low-volatility symbol tradable at all. Measured
+    on live data: at 1.5*ATR the geometry gives BTC 0.56% and ETH 1.53% against a 1.80%
+    floor, so a pure-geometry stop would be refused by the gate on both - and four of
+    the seven settled trades, taken before the floor existed, fail it too. Taking the
+    maximum keeps the rule self-consistent instead of mutually unsatisfiable.
+
+    Kept in `common` rather than `risk_gate` because `risk_gate` imports this module and
+    the reverse would be a cycle; `risk_gate.estimated_cost_fraction` and this function
+    are asserted to agree in tests/test_cost_model.py.
+    """
+    atr_distance = float(stop_atr_mult(config)) * float(atr)
+    round_trip = round_trip_cost_fraction(config)
+    budget = (config or {}).get("max_friction_r", 0.10)
+    friction_distance = (round_trip / budget * float(entry)) if (budget and round_trip) else 0.0
+    return max(atr_distance, friction_distance)
+
+
+def round_trip_cost_fraction(config):
+    """The modelled round-trip cost as a fraction of entry; 0.0 without a cost model.
+
+    An absent config means "no cost model available" (the replay rig builds candidates
+    before policy is loaded in some unit tests), and charging the friction floor then
+    would invent a floor out of nothing. `risk_gate.estimated_cost_fraction` is the live
+    accessor and the two are asserted equal in tests/test_cost_model.py.
+    """
+    if not config:
+        return 0.0
+    return (2 * config["taker_fee_pct"] + config["expected_slippage_pct"]
+            + config["expected_funding_pct"])
+
+
+def derived_levels(entry, atr, direction, config):
+    """Stop, TP1, TP2 as policy derives them — the ONE copy both sides call.
+
+    `replay._candidate` and the live gate must call this same function, or the rig
+    scores a system nobody trades. Returns the levels plus the R distance they were
+    built from, so a caller can state the tolerance in units of R rather than in ticks.
+    """
+    risk = derived_stop_distance(entry, atr, config)
+    tp1_mult, tp2_mult = tp_r_mults(config)
+    sign = 1 if direction == "long" else -1
+    return {"risk": risk,
+            "stop_loss": float(entry) - sign * risk,
+            "tp1": float(entry) + sign * risk * tp1_mult,
+            "tp2": float(entry) + sign * risk * tp2_mult,
+            "tp1_r_mult": tp1_mult, "tp2_r_mult": tp2_mult,
+            "stop_atr_mult": stop_atr_mult(config)}
+
+
+def net_rr(target_r_mult, stop_distance_pct, config):
+    """Net R:R the gate will compute for a target at `target_r_mult` times the stop.
+
+    `calculate_rr` subtracts the round-trip cost from the reward AND adds it to the
+    risk, so the net figure is strictly BELOW the gross multiple and approaches it only
+    as the stop widens:
+
+        net = (target_r * R - c) / (R + c)     with R, c as fractions of entry
+
+    This is the function that makes the self-lock in `validate_config` checkable
+    without importing `schema` (which would be a cycle).
+    """
+    cost = round_trip_cost_fraction(config)
+    risk = float(stop_distance_pct)
+    reward = float(target_r_mult) * risk
+    return (reward - cost) / (risk + cost) if risk + cost > 0 else -1.0
+
+
+def stop_atr_mult(config):
+    """`stop_atr_mult` from policy, falling back to the historical 1.5."""
+    value = (config or {}).get("stop_atr_mult")
+    return 1.5 if value is None else float(value)
+
+
+def tp_r_mults(config):
+    """`(tp1_r_mult, tp2_r_mult)` from policy, falling back to the historical 2.5/3.5."""
+    value = config or {}
+    tp1 = value.get("tp1_r_mult")
+    tp2 = value.get("tp2_r_mult")
+    return (2.5 if tp1 is None else float(tp1),
+            3.5 if tp2 is None else float(tp2))
+
+
 def validate_config(config):
     """Reject a policy configuration that breaks the hard risk ceilings.
 
@@ -286,6 +388,35 @@ def validate_config(config):
     if config.get("tp2_r_mult") is not None and config.get("tp1_r_mult") is not None \
             and config["tp2_r_mult"] < config["tp1_r_mult"]:
         raise ValueError("invalid config: tp2_r_mult must be >= tp1_r_mult")
+    # The self-lock. Once live geometry is derived from `tp1_r_mult` (route B), an entry
+    # standard that the geometry cannot reach stops the system trading entirely rather
+    # than merely tightening it: `net_rr` is strictly below the gross multiple, so
+    # `tp1_r_mult == rr_min` admits NOTHING, ever. Measured on the reviewer's numbers for
+    # baseline-14 (tp1_r_mult 1.5, rr_min 2.5): 1.2727 at a 1.8% stop and 1.4910 at 50%,
+    # i.e. refused on every snapshot in the rig - 0 trades, `eligible=false`, autopromote
+    # permanently silent. The binding case is the TIGHTEST permitted stop, because
+    # `net_rr` rises monotonically with stop distance and the friction floor is the
+    # tightest stop policy can produce.
+    #
+    # Grades that cannot trade are skipped: `allow_weak_signals=false` means the gate
+    # never applies `rr_min_weak`, so it cannot lock anything. Enabling weak signals is
+    # itself a config edit, so it re-runs this check and fails closed at that point.
+    budget = config.get("max_friction_r", 0.10)
+    if budget > 0:
+        floor_pct = round_trip_cost_fraction(config) / budget
+        worst = net_rr(tp_r_mults(config)[0], floor_pct, config)
+        for grade in ("strong", "medium", "weak"):
+            if grade == "weak" and not config.get("allow_weak_signals"):
+                continue
+            minimum = config.get("rr_min_" + grade)
+            if minimum is None:
+                continue
+            if worst < float(minimum):
+                raise ValueError(
+                    "invalid config: self-locking entry standard - tp1_r_mult=%s yields net "
+                    "R:R %.4f at the friction-floor stop %.4f, below rr_min_%s=%.4f; the gate "
+                    "would refuse every proposal and the system would stop trading"
+                    % (tp_r_mults(config)[0], worst, floor_pct, grade, float(minimum)))
     if config["mode"] == "live" and os.environ.get("TRADING_ENABLE_LIVE") != "YES":
         raise ValueError("live mode also requires TRADING_ENABLE_LIVE=YES")
     return config

@@ -27,7 +27,8 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import ROOT, Store, canonical, load_config, read_json, timestamp
+from common import (ROOT, Store, canonical, derived_levels, load_config, read_json,
+                    stop_atr_mult, timestamp)
 from regime import gate_view
 from risk_gate import _strength_value, estimated_cost_fraction, evaluate
 from schema import PROPOSAL, validate
@@ -54,6 +55,26 @@ def limits(proposal, config, snapshot, regime=None):
     entry = float(proposal.get("entry_price") or 0)
     atr = float(((snapshot or {}).get("features") or {}).get("atr") or 0)
     friction_budget = config.get("max_friction_r", 0.10)
+    # Route B: the exit levels are derived from policy, and the gate refuses anything
+    # else (`geometry_off_policy`). Printing them here is what keeps the Proposer from
+    # having to reproduce the derivation - restating a rule by hand in a prompt is how
+    # the cost formula, the risk ceiling and the ATR floor each drifted apart before.
+    geometry = None
+    if snapshot is not None and entry > 0 and atr > 0:
+        direction = proposal.get("direction") or "long"
+        levels = derived_levels(entry, atr, direction, config)
+        geometry = {
+            "note": "use these EXACT levels (round to tickSz); the gate refuses any other",
+            "stop_loss": levels["stop_loss"], "tp1": levels["tp1"], "tp2": levels["tp2"],
+            "risk": levels["risk"],
+            "risk_pct": levels["risk"] / entry,
+            "binding_floor": ("friction" if levels["risk"] > atr * stop_atr_mult(config)
+                              else "atr"),
+            "atr_stop_pct": (atr * stop_atr_mult(config)) / entry,
+            "friction_floor_pct": (cost / friction_budget) if friction_budget > 0 else 0.0,
+            "stop_atr_mult": levels["stop_atr_mult"],
+            "tp1_r_mult": levels["tp1_r_mult"], "tp2_r_mult": levels["tp2_r_mult"],
+        }
     return {
         "cost_fraction": cost,
         # risk ceiling: the multiplier shrinks the ALLOWANCE, not just the position
@@ -66,6 +87,7 @@ def limits(proposal, config, snapshot, regime=None):
         "min_stop_distance_pct": cost / friction_budget if friction_budget > 0 else 0.0,
         "min_stop_distance_atr": atr,
         "min_stop_distance_atr_pct": (atr / entry) if entry > 0 else 0.0,
+        "geometry": geometry,
         "snapshot_age_seconds": (utcnow_ts() - timestamp(snapshot["created_at"])) if snapshot else None,
         "snapshot_ttl_seconds": config["snapshot_ttl_seconds"],
         "max_entry_deviation_pct": config.get("max_entry_deviation_pct", .005),

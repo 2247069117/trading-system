@@ -3,7 +3,7 @@ import math
 import time
 from decimal import Decimal, ROUND_DOWN, ROUND_UP
 
-from common import timestamp
+from common import derived_levels, timestamp
 from market import quote, signal
 from regime import gate_view
 from schema import PROPOSAL, calculate_rr, validate
@@ -161,6 +161,20 @@ def evaluate(proposal, current_price=None, config=None, snapshot=None, regime=No
             errors.append("signal_overstated")
         if snapshot["funding"] * (1 if long else -1) > .0001:
             errors.append("funding_extreme")
+        # Route B: the exit geometry is POLICY, not the proposer's choice. The executor
+        # places `proposal["stop_loss"]/["tp1"]/["tp2"]` verbatim, so whatever the
+        # proposer writes IS the traded geometry - and it had drifted far from policy
+        # (settled trades ran tp1_r 2.70-6.52 against a 2.5 default), which made every
+        # geometry knob in the policy unreachable in live trading. The levels must now be
+        # the ones `common.derived_levels` produces; a free-hand target is refused here
+        # instead of being traded. Tolerance is 2% of R, which absorbs rounding to
+        # tickSz without admitting a substituted geometry.
+        derived = derived_levels(entry, f["atr"], proposal["direction"], config)
+        tolerance = 0.02 * derived["risk"]
+        if (abs(sl - derived["stop_loss"]) > tolerance
+                or abs(tp1 - derived["tp1"]) > tolerance
+                or abs(tp2 - derived["tp2"]) > tolerance):
+            errors.append("geometry_off_policy")
     return {"ok": not errors, "errors": errors, "calculated_rr": rr, "regime": view}
 
 

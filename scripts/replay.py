@@ -7,7 +7,8 @@ import math
 from collections import defaultdict
 
 import ratchet
-from common import ROOT, Store, canonical, digest, load_config, save_json, timestamp, utcnow
+from common import (ROOT, Store, canonical, derived_levels, digest, load_config,
+                    save_json, stop_atr_mult, timestamp, tp_r_mults, utcnow)
 from market import signal
 from risk_gate import estimated_trade_cost, rr_threshold
 from schema import calculate_rr
@@ -21,23 +22,26 @@ SNAPSHOT_SECONDS = 900  # the observed scan cadence: one snapshot per 15 minutes
 # `risk_cap_*` and the holding clocks. The result was a rig that could not SEE the
 # knobs it was scoring: changing `rr_min_medium` 2.5 -> 1.5 left all 2053 shadow
 # results byte-identical, so every candidate scored exactly like the incumbent and the
-# promotion gate could never open - for ANY candidate, however sound. The numbers are
-# the historical ones, so evidence is reproducible; they are now policy, so changing
-# one changes the evidence.
+# promotion gate could never open - for ANY candidate, however sound.
+#
+# The derivation itself now lives in `common.derived_levels` and the LIVE gate calls the
+# same function (route B). That matters more than where the numbers sit: while these were
+# policy but read only here, a candidate could change `tp1_r_mult` and move the RIG while
+# live take-profits still came from whatever the proposer wrote - the reviewer rejected
+# baseline-14 for exactly that ("只改了模拟器常量"). One function, both sides, or the
+# evidence describes a system that does not exist.
 DEFAULT_GEOMETRY = {"stop_atr_mult": 1.5, "tp1_r_mult": 2.5, "tp2_r_mult": 3.5}
 
 
 def geometry(config):
-    """The exit geometry the rig simulates, read from policy.
+    """The multiples the rig simulates, through the shared accessors.
 
-    Derived rather than written down so a candidate that proposes a different geometry
-    is actually simulated with it; that is the whole point of allowing it to propose.
+    Kept as a named function because callers and tests read it, but it is now a thin
+    view over `common.stop_atr_mult` / `common.tp_r_mults` so the defaults cannot drift
+    between this file and the gate.
     """
-    value = dict(DEFAULT_GEOMETRY)
-    for key in value:
-        if (config or {}).get(key) is not None:
-            value[key] = float(config[key])
-    return value
+    tp1, tp2 = tp_r_mults(config)
+    return {"stop_atr_mult": stop_atr_mult(config), "tp1_r_mult": tp1, "tp2_r_mult": tp2}
 
 
 def _passes_entry_standard(candidate, config):
@@ -81,13 +85,8 @@ def _candidate(snapshot, direction, condition, strategy_id, strategy_version,
     atr = float(snapshot["features"]["atr"])
     if not math.isfinite(entry) or not math.isfinite(atr) or atr <= 0:
         return None
-    geo = geometry(config)
-    risk = atr * geo["stop_atr_mult"]
-    stop = entry - risk if direction == "long" else entry + risk
-    tp1 = (entry + risk * geo["tp1_r_mult"] if direction == "long"
-           else entry - risk * geo["tp1_r_mult"])
-    tp2 = (entry + risk * geo["tp2_r_mult"] if direction == "long"
-           else entry - risk * geo["tp2_r_mult"])
+    levels = derived_levels(entry, atr, direction, config)
+    stop, tp1, tp2 = levels["stop_loss"], levels["tp1"], levels["tp2"]
     value = {"symbol": snapshot["symbol"], "direction": direction, "condition": condition,
              "signal_strength": evidence["strength"], "entry": entry, "stop": stop,
              "tp1": tp1, "tp2": tp2, "created_at": snapshot["created_at"],
