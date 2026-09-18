@@ -179,6 +179,41 @@ class ProposalIsVerifiableTests(unittest.TestCase):
         self.assertNotEqual(first, second)
 
 
+class PrecedenceTests(unittest.TestCase):
+    """`state/config.json` owns the bar; `state/regime.json` is only the fallback.
+
+    This is the one thing an operator can get wrong, because both files can carry the key
+    and only one of them is inside `policy_hash`. Editing the regime file while the config
+    carries the key would change nothing and look like a bug.
+    """
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="precedence-"))
+        (self.root / "state").mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def _write_regime(self, value):
+        (self.root / "state" / "regime.json").write_text(json.dumps(value), encoding="utf-8")
+
+    def test_the_config_wins_over_the_regime_file(self):
+        from regime import policy
+        self._write_regime({"disabled_conditions": {"trending": ["A"], "choppy": ["A"],
+                                                    "high_volatility": ["A"]}})
+        config = {"disabled_conditions": {"trending": [], "choppy": ["B"],
+                                          "high_volatility": []}}
+        self.assertEqual(policy(config, self.root)["disabled_conditions"]["choppy"], ["B"])
+        self.assertEqual(policy(config, self.root)["disabled_conditions"]["trending"], [])
+
+    def test_the_regime_file_still_works_when_the_config_is_silent(self):
+        """An older config (and every pre-baseline-18 rollback target) has no such key."""
+        from regime import policy
+        self._write_regime({"disabled_conditions": {"trending": [], "choppy": ["B"],
+                                                    "high_volatility": []}})
+        self.assertEqual(policy({}, self.root)["disabled_conditions"]["choppy"], ["B"])
+
+
 class ValidatorTests(unittest.TestCase):
     """The bar a proposal must clear is the gate's own validator, not a second copy."""
 
