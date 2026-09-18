@@ -1,13 +1,26 @@
 #!/usr/bin/env python3
 """Proposer monitor：按市场状态（regime）决定是否唤醒 Proposer。
 
-设计（2026-09-10，配合网格策略分工）：
+设计（2026-09-10，配合网格策略分工）。**2026-09-18 复测：静默仍成立，但理由要换。**
+
 - 网格吃震荡（choppy），Proposer 吃趋势（trending/high_volatility）。
-- choppy 时 Proposer 静默：B 模板已被 regime 门卫禁用，A/C 在震荡市历史全熔断，
-  唤醒只会烧 token + 推 no_signal。grid 由 GridMonitor cron 独立管理。
+- choppy 时 Proposer 静默。原注释写「A/C 在震荡市历史全熔断」——那是**旧几何**下的
+  说法（当时回放台自带 1.5×ATR 止损、2.5R/3.5R 目标）。route B 之后几何由政策派生，
+  用当前政策（baseline-16）重测 584 个样本，choppy 期净 R：A −0.09（n=190）、
+  B −0.67（n=264）、C +0.06（n=41）；只看「开仓到离场全程 choppy」的纯净子集
+  （排除跨 regime 离场的混淆）：A −0.20（n=143）、B −0.70（n=215）、C −0.09（n=18）。
+  同一测量里 trending/high_volatility 期 A +1.03（n=15）、C +1.51（n=10），差异显著
+  （t = −5.58 / −9.45）。**结论不变：choppy 不值得唤醒。但 A/C 不是「熔断」而是「接近
+  零」，C 在混合样本里甚至为正**——用「全熔断」描述会让人以为有更强的证据。
+- 「网格吃震荡」这条前提**在 2026-09-17 网格停用后已不成立**。静默现在只由上面的实测
+  支撑，不再由「那段时间有网格接管」支撑；重新启用网格时两者的关系要重新确认。
 - trending / high_volatility 时唤醒 Proposer 扫描提案（B 模板解禁）。
 - regime 缺失/过期（scan cron 挂）→ 保守唤醒，让 Proposer 自己 scan 自愈。
 - 有活跃持仓或 halt 时静默（Proposer 跑了也会被 active_execution_or_halt 拒）。
+
+复测工具/口径：`scripts/choppy_silence_evidence.py`。注意它按快照特征重建市场级标签
+（取 BTC/ETH 中最严重者），与 `state/regime.json` 由 `regime.assess()` 落库的标签同源
+但非同一份数据 —— 要断言门的行为，仍应直接读 `regime.assess()`。
 
 **所有静默分支必须输出同一个常量 `proposer:idle`（2026-09-16 修）。**
 原实现里「持仓中/halt」分支直接 return（空串），而「choppy」分支 print("regime:" +
