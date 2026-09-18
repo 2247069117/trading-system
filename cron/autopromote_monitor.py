@@ -67,6 +67,11 @@ def main():
     if error or not decision:
         print("⚠️ 策略自动晋升检查失败: " + str(error))
         return 1
+    # A failed `prepare` was previously discarded into `prep_error` and never read, so a
+    # broken evidence step was invisible unless `decide` also failed. Surface it: the
+    # decision below is then made on stale evidence, which is worth knowing.
+    if prep_error:
+        print("⚠️ 回放证据生成失败（本轮决策基于已有证据）: " + str(prep_error))
     action = decision.get("action")
     if action == "none":
         # Evidence generation is progress worth one line (it happens once per candidate),
@@ -75,6 +80,18 @@ def main():
             print("🔬 已为候选 %s 生成回放证据：%s → %s 条（门槛通过=%s）"
                   % (row.get("version"), row.get("evidence_before"),
                      row.get("shadow_results"), row.get("eligible")))
+        # A stalled candidate is NOT progress and must not be reported as evidence. Say what
+        # is wrong instead: this is the line that would have explained baseline-14's sixteen
+        # identical "0 → 0 条" ticks as "this candidate can never trade". Reported once, on
+        # the tick that diagnoses it - a recorded stall is not reprinted, or the job would
+        # spam a condition it cannot fix. `autopromote.py status` still lists it on demand.
+        for row in (prepared or {}).get("stalled", []):
+            if row.get("already_recorded"):
+                continue
+            print("🧱 候选 %s 无法生成证据：%s\n   · 处置：%s"
+                  % (row.get("version"), row.get("reason"),
+                     "该候选的配置不可变，此结论不会改变；建议 retire"
+                     if row.get("permanent") else "证据补齐后会自动重试"))
         return 0
     label = {"promote_canary": "晋升到 canary",
              "promote_active": "晋升到 active（替换现任）",

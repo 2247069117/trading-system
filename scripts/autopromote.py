@@ -32,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from adopt import adopt, rollback_config
 from strategist import replay_candidate
 from common import (ROOT, Store, canonical, digest, load_config, read_json, save_json,
-                    utcnow)
+                    utcnow, validate_config)
 from strategy_registry import (EVIDENCE_MODEL_VERSION, current_status, list_strategies,
                                promote, retire, score, strategy_identity, strategy_key)
 
@@ -233,6 +233,43 @@ def policy():
     return read_json(path) or {}
 
 
+def _record_stall(store, staged, version, reason):
+    """Remember a candidate that cannot mint evidence, so it is diagnosed once, not per tick."""
+    store.put("candidate_stall", staged["candidate_id"],
+              {"schema_version": 1, "candidate_id": staged["candidate_id"],
+               "version": version, "reason": str(reason)[:300], "at": utcnow()})
+
+
+def _stall_diagnosis(staged):
+    """Why a candidate's replay admitted no snapshot, and whether retrying could help.
+
+    The common cause is a self-locking entry standard: with live geometry derived from
+    `tp1_r_mult` (route B), a target at or below `rr_min` makes `net_rr` fail at every stop
+    distance, so the gate refuses every proposal and the replay mints nothing. Running the
+    candidate's own config through `validate_config` names that exactly, which is the
+    difference between "0 evidence" and "this candidate can never trade".
+
+    `permanent` matters because the caller records the diagnosis and stops re-replaying:
+    a config that fails validation can never change (a candidate's derived config is
+    immutable and its id is a digest of it), whereas "no snapshots yet" clears itself.
+    """
+    try:
+        derived = read_json(staged["config_path"])
+    except (OSError, ValueError, KeyError) as exc:
+        return {"reason": "candidate config unreadable: %s" % exc, "permanent": False}
+    try:
+        validate_config(derived)
+    except ValueError as exc:
+        return {"reason": "invalid candidate config: " + str(exc).splitlines()[0][:300],
+                "permanent": True}
+    except Exception as exc:                     # a malformed file is a stall too
+        return {"reason": "candidate config rejected: %s" % exc, "permanent": False}
+    return {"reason": ("config passes validate_config but the replay admitted no snapshot: "
+                       "the entry standard is unreachable at this candidate's geometry or "
+                       "symbol set"),
+            "permanent": False}
+
+
 def prepare(store, config, policy=None, limit=1):
     """Mint the evidence a staged candidate needs before it can be scored at all.
 
@@ -251,11 +288,9 @@ def prepare(store, config, policy=None, limit=1):
         return {"schema_version": 1, "generated_at": utcnow(), "prepared": [],
                 "reason": "auto promotion is disabled (absent = off)"}
     min_samples = int(config.get("challenger_min_samples", 50))
-    prepared, skipped = [], []
+    prepared, skipped, stalled = [], [], []
+    replayed = 0                              # full replays spent this tick, not candidates
     for staged in sorted(store.all("candidate_stage"), key=lambda item: item.get("version", "")):
-        if len(prepared) >= limit:
-            skipped.append({"version": staged.get("version"), "reason": "limit reached"})
-            continue
         version = staged.get("version")
         # `stage()` records only version/config_path/policy_hash, so the strategy_id must
         # come from the candidate's own derived config - the same file `replay_candidate`
@@ -281,6 +316,18 @@ def prepare(store, config, policy=None, limit=1):
         if status not in ("shadow", "canary"):
             skipped.append({"version": version, "status": status, "reason": "already decided"})
             continue
+        # A permanently stalled candidate was diagnosed on an earlier tick. Its config is
+        # immutable, so the conclusion cannot change: re-replaying it would burn a full
+        # replay (minutes of work) to print the same line again. Report the recorded reason
+        # instead - `baseline-14` printed the identical message sixteen times this way.
+        recorded = store.get("candidate_stall", staged["candidate_id"])
+        if recorded:
+            stalled.append({"version": version, "candidate_id": staged["candidate_id"],
+                            "permanent": True, "already_recorded": True,
+                            "reason": recorded.get("reason"),
+                            "at": recorded.get("at"),
+                            "detail": "diagnosed on an earlier tick; not re-replayed"})
+            continue
         try:
             report = score(store, None, strategy["strategy_id"], version, min_samples,
                            config.get("challenger_min_profit_factor", 1.2),
@@ -293,13 +340,55 @@ def prepare(store, config, policy=None, limit=1):
             skipped.append({"version": version, "evidence": have,
                             "reason": "already has enough evidence"})
             continue
-        result = replay_candidate(store, config, staged["candidate_id"])
+        if replayed >= limit:
+            skipped.append({"version": version, "reason": "limit reached"})
+            continue
+        try:
+            result = replay_candidate(store, config, staged["candidate_id"])
+        except ValueError as exc:
+            # A per-candidate refusal (unregistered version, staged-policy digest mismatch)
+            # is deterministic in the candidate's immutable inputs, so it is recorded once
+            # instead of failing the whole tick every six hours. `replay_candidate` raises
+            # rather than returning empty, which is why this is separate from the zero-mint
+            # case below.
+            _record_stall(store, staged, version, exc)
+            stalled.append({"version": version, "candidate_id": staged["candidate_id"],
+                            "evidence_before": have, "shadow_results": 0, "permanent": True,
+                            "reason": "replay refused this candidate: %s" % str(exc)[:200],
+                            "detail": "recorded; not retried, because it cannot change"})
+            continue
+        replayed += 1
+        minted = int(result.get("shadow_results") or 0)
+        # `shadow_results` counts the candidates the replay was able to CONSTRUCT, not the
+        # rows it wrote, so zero means `replay._candidate` refused every snapshot in the
+        # store - the candidate's own entry standard is unreachable. That is a permanent
+        # stall, not progress, and reporting it as "generated evidence: 0 -> 0" is how a
+        # candidate that can never be promoted looked like a healthy tick. Baseline-14 did
+        # exactly this for sixteen runs: `tp1_r_mult=1.5` against `rr_min=1.5` yields a net
+        # R:R of 1.2727 at the friction-floor stop, below the standard at every distance,
+        # so the gate refuses everything and no amount of re-replaying will change it.
+        # Diagnose it here so the caller can say what is wrong instead of printing a zero.
+        if minted == 0 and have == 0:
+            diagnosis = _stall_diagnosis(staged)
+            # Record a PERMANENT stall so the next tick does not spend another full replay
+            # reaching the same conclusion. The candidate's derived config is immutable and
+            # its id is a digest of it, so "invalid config" can never become valid; a
+            # transient stall (no snapshots yet) is deliberately not recorded.
+            if diagnosis["permanent"]:
+                _record_stall(store, staged, version, diagnosis["reason"])
+            stalled.append({"version": version, "candidate_id": staged["candidate_id"],
+                            "evidence_before": have, "shadow_results": 0,
+                            "permanent": diagnosis["permanent"],
+                            "reason": diagnosis["reason"],
+                            "detail": "the candidate's entry standard admitted no snapshot; "
+                                      "re-replaying cannot change this"})
+            continue
         prepared.append({"version": version, "candidate_id": staged["candidate_id"],
                          "evidence_before": have,
-                         "shadow_results": result.get("shadow_results"),
+                         "shadow_results": minted,
                          "eligible": (result.get("report") or {}).get("eligible")})
     return {"schema_version": 1, "generated_at": utcnow(), "prepared": prepared,
-            "skipped": skipped}
+            "stalled": stalled, "skipped": skipped}
 
 
 if __name__ == "__main__":
@@ -316,6 +405,14 @@ if __name__ == "__main__":
     try:
         if args.command == "status":
             value = {"strategies": list_strategies(store), "policy": policy()}
+            # Stalled candidates stay quiet in the monitor (a condition it cannot fix must not
+            # be reprinted every tick), so surface them here instead of losing them.
+            stalls = store.all("candidate_stall")
+            if stalls:
+                value["stalled"] = sorted(
+                    ({"version": row.get("version"), "reason": row.get("reason"),
+                      "at": row.get("at")} for row in stalls),
+                    key=lambda row: row.get("at") or "")
         elif args.command == "prepare":
             value = prepare(store, config, policy(), limit=args.limit)
         else:
