@@ -1,26 +1,38 @@
 #!/usr/bin/env python3
 """Proposer monitor：按市场状态（regime）决定是否唤醒 Proposer。
 
-设计（2026-09-10，配合网格策略分工）。**2026-09-18 复测：静默仍成立，但理由要换。**
+设计（2026-09-10，配合网格策略分工）。**2026-09-18 用门自己的 labeler 复测。**
+
+⚠️ 复测有两个版本：第一版在脚本里**重实现**了标签规则，错三处（`SEVERITY` 把 choppy
+与 trending 写反；读 `features["trend_slope_pct"]` 而该键在快照里**不存在**，于是
+`trending` 永远产不出来；`atr_rank` 用 `atr/atr_p95` 近似而非经验分位），其数字**已作废**。
+下面全部来自 `regime.classify`（门自己的函数，脚本不再持有副本）。
 
 - 网格吃震荡（choppy），Proposer 吃趋势（trending/high_volatility）。
-- choppy 时 Proposer 静默。原注释写「A/C 在震荡市历史全熔断」——那是**旧几何**下的
-  说法（当时回放台自带 1.5×ATR 止损、2.5R/3.5R 目标）。route B 之后几何由政策派生，
-  用当前政策（baseline-16）重测 584 个样本，choppy 期净 R：A −0.09（n=190）、
-  B −0.67（n=264）、C +0.06（n=41）；只看「开仓到离场全程 choppy」的纯净子集
-  （排除跨 regime 离场的混淆）：A −0.20（n=143）、B −0.70（n=215）、C −0.09（n=18）。
-  同一测量里 trending/high_volatility 期 A +1.03（n=15）、C +1.51（n=10），差异显著
-  （t = −5.58 / −9.45）。**结论不变：choppy 不值得唤醒。但 A/C 不是「熔断」而是「接近
-  零」，C 在混合样本里甚至为正**——用「全熔断」描述会让人以为有更强的证据。
+- 标签分布（302 小时实测）：choppy **86.1%** / high_volatility 11.6% / trending 2.3%；
+  choppy 连续段 7 段，中位 23 小时，最长 120 小时。所以静默意味着 Proposer 绝大部分时间
+  不在场 —— 这正是要拿数据审它的原因。
+- choppy 期静默。**结论按模板分开看，原注释「A/C 在震荡市历史全熔断」只对 A 成立：**
+  * **A：静默有据。** 只算真实离场（排除 48.5h 窗口截断的盯市价）choppy **−0.5801 R**
+    （n=342，胜率 19.9%）vs 其他 regime **+0.0011**（n=100），t = −3.48。这是 route B 的
+    副作用：旧几何（2.5R 目标）下 A 在 choppy 是 **+0.18**，新几何（3.0R）下转负。
+  * **C：静默无据。** choppy **+0.7595 R**（n=36，胜率 52.8%）vs 其他 **+0.3532**（n=29），
+    t = 0.84 —— 测不出 choppy 惩罚。C 是**唯一不被 choppy 伤到的模板**，静默把它一起关掉了。
+    样本偏小（n=36），只能说「没有证据支持关掉它」，不能说「它一定赚」。
+  * **B：每个 regime 都亏，且门禁名单是反的。** 真实离场里 B 几乎只有止损：choppy −0.6147
+    （n=296）、trending −1.0869（n=15，胜率 **0%**）、high_volatility −0.8705（n=186，胜率
+    **0%**）。门在 **choppy 禁 B**、在 trending/high_volatility **放开 B** —— 恰好把它放在
+    表现最差的地方。这条与 `state/regime.json` 的 `disabled_conditions` 有关，改动前需单独确认。
 - 「网格吃震荡」这条前提**在 2026-09-17 网格停用后已不成立**。静默现在只由上面的实测
   支撑，不再由「那段时间有网格接管」支撑；重新启用网格时两者的关系要重新确认。
-- trending / high_volatility 时唤醒 Proposer 扫描提案（B 模板解禁）。
+- trending / high_volatility 时唤醒 Proposer 扫描提案。
 - regime 缺失/过期（scan cron 挂）→ 保守唤醒，让 Proposer 自己 scan 自愈。
 - 有活跃持仓或 halt 时静默（Proposer 跑了也会被 active_execution_or_halt 拒）。
 
-复测工具/口径：`scripts/choppy_silence_evidence.py`。注意它按快照特征重建市场级标签
-（取 BTC/ETH 中最严重者），与 `state/regime.json` 由 `regime.assess()` 落库的标签同源
-但非同一份数据 —— 要断言门的行为，仍应直接读 `regime.assess()`。
+测量工具：`scripts/choppy_silence_evidence.py`（调用 `regime.classify`，1 小时 K 线）。
+已知近似：该脚本只能用**当前**资金费率（交易所封装无历史），而 `classify` 也会因
+`|funding| ≥ 0.10%` 判 high_volatility；当前值低两个数量级，故视作非约束，但历史极端
+资金费期会被本工具低估为 choppy/trending。
 
 **所有静默分支必须输出同一个常量 `proposer:idle`（2026-09-16 修）。**
 原实现里「持仓中/halt」分支直接 return（空串），而「choppy」分支 print("regime:" +
