@@ -47,9 +47,10 @@ print("  recent_trades 字段: %s" % sorted(recent[0].keys()) if recent else "  
 print("  recent_trades 含 condition 吗: %s"
       % ("是" if recent and "condition" in recent[0] else "否"))
 print()
-print("  candidate schema 能表达的字段: changes(TUNABLE 29项) / symbols_add / symbols_remove /")
+print("  candidate schema 能表达的字段: changes(TUNABLE) / symbols_add / symbols_remove /")
 print("                               allow_weak_signals / grid")
-print("  → 能否提议「禁用模板 B」: **不能**（regime 的 disabled_conditions 不在任何可提字段里）")
+print("  → 能否提议「禁用模板 B」: **能**（`disabled_conditions` 现在是 policy 键；")
+print("     回放按候选自己的名单剔除候选，所以该提案有自己的证据，不再与现任逐字节相同）")
 print("  → 能否提议新模板:        **不能**（模板是 market.signal 的硬编码）")
 
 print()

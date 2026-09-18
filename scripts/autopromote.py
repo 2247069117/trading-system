@@ -29,7 +29,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from adopt import adopt, rollback_config
+from adopt import adopt, adopt_staged, rollback_config, validate_staged
 from strategist import replay_candidate
 from common import (ROOT, Store, canonical, digest, load_config, read_json, save_json,
                     utcnow, validate_config)
@@ -88,6 +88,32 @@ def review_verdict(store, version):
         review = store.get("strategy_review", staged.get("candidate_id"))
         if review and review.get("policy_hash") == staged.get("policy_hash"):
             return review
+    return None
+
+
+def _staged_config(store, version):
+    """The config a staged candidate was scored and reviewed against.
+
+    Read from `candidate_stage.config_path` rather than re-derived from the candidate's
+    `changes`: that file is what `replay` simulated, so it is the only thing whose evidence
+    the score report can be describing. Re-deriving would let a live-config drift silently
+    enter a version whose evidence never covered it.
+
+    Returns None when there is no staged config, or when the file no longer hashes to the
+    `policy_hash` the review is bound to (a revision that was re-staged or edited).
+    """
+    for staged in store.all("candidate_stage"):
+        if staged.get("version") != version:
+            continue
+        try:
+            config = read_json(staged.get("config_path"))
+        except (OSError, ValueError, TypeError):
+            return None
+        if digest(config) != staged.get("policy_hash"):
+            return None
+        return {"version": version, "config": config,
+                "candidate_id": staged.get("candidate_id"),
+                "policy_hash": staged.get("policy_hash")}
     return None
 
 
@@ -181,10 +207,40 @@ def apply(store, decision, operator="auto-committee", config=None):
     if action == "promote_active":
         report = store.get("strategy_score", decision["score_id"])
         version = decision["version"]
+        staged = _staged_config(store, version)
+        if staged is None:
+            raise ValueError("cannot promote %s: no staged candidate config matching its "
+                             "reviewed policy hash" % version)
+        # The live policy belonging to THIS store. Falling back to the module-level ROOT
+        # would let a caller act on a store whose config file is somewhere else entirely.
+        live = config if config is not None else load_config(store.root)
+        # Validate BEFORE anything changes. Promoting first and writing second would be
+        # fail-OPEN: a write that failed after `promote` had already flipped the registry
+        # would leave the live file naming the promoted version, and the next
+        # `supervisor.tick` would re-register it and run it - through the gate that exists
+        # to stop exactly that. So every predictable refusal is raised here, while the
+        # system is still in its previous state.
+        candidate, _ = validate_staged(store, live, staged["config"])
         if decision.get("retire"):
             retire(store, "baseline", decision["retire"], operator)
         result = promote(store, "baseline", version, "active", report, operator)
-        return {**decision, "applied": True, "status": result["status"]}
+        # THE LAST HOP. `register -> score -> promote` is pure bookkeeping: nothing in the
+        # registry chain writes `state/config.json`, and the running system reads its policy
+        # from that file. Promoting without adopting therefore changes a label and NOTHING
+        # else - measured with a probe on this exact path: `adopt()` called 0 times, the
+        # live config byte-identical afterwards, while the decision still reported
+        # `applied: true`. Worse, the very next `supervisor.tick` re-registers the version
+        # the FILE names and retires the one just promoted (`register` keeps `active`
+        # exclusive by construction), so the promotion was not merely inert - it was undone.
+        #
+        # The STAGED config is written verbatim: it is what the reviewer reviewed and what
+        # `replay` scored, so anything else would make the score report describe a system
+        # that does not run.
+        adopted = adopt_staged(store, live, candidate, operator,
+                               reason="promote %s: %s" % (version, decision.get("reason") or ""))
+        return {**decision, "applied": True, "status": result["status"],
+                "adopted": adopted["adopted"], "from": adopted["from"],
+                "changes": adopted["changes"]}
     if action == "rollback":
         # Reverting is an append-only operation: `promote` refuses retired versions by
         # design, so instead of un-retiring the old one we re-adopt its policy under a new
@@ -195,9 +251,10 @@ def apply(store, decision, operator="auto-committee", config=None):
         if not previous:
             raise ValueError("cannot roll back: no stashed config for " + baseline)
         from strategist import TUNABLE
+        live = config if config is not None else load_config(store.root)
         changes = {key: previous[key] for key in TUNABLE
-                   if key in previous and (config or {}).get(key) != previous[key]}
-        result = adopt(store, config or load_config(), changes, operator,
+                   if key in previous and live.get(key) != previous[key]}
+        result = adopt(store, live, changes, operator,
                        reason="rollback from %s: %s" % (incumbent, decision.get("detail") or ""))
         # Mark the promotion we reversed, so the same version is never rolled back twice
         # and the two cannot oscillate.

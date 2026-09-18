@@ -51,9 +51,25 @@ class Base(unittest.TestCase):
         shutil.rmtree(self.root, ignore_errors=True)
 
     # ---- helpers -------------------------------------------------------------
+    def live_at(self, version):
+        """Put the live config (file and memory) at `version`, as production has it.
+
+        In production the file's `strategy_version` IS the active version - that is how the
+        supervisor knows which identity to re-register each tick. A fixture where the file
+        and the incumbent disagree would hide the very mismatch the last hop exists to fix.
+        """
+        self.config = dict(self.config, strategy_version=version)
+        self.live.write_text(json.dumps(self.config), encoding="utf-8")
+        return self.config
+
     def add_version(self, version, status="shadow", policy=None):
+        # Register with the digest of the version's OWN derived config, as `strategist.stage`
+        # does. A placeholder hash would make the fixture disagree with the config file on
+        # disk, and every check that ties the two together (the last hop, the review binding)
+        # would pass vacuously.
         return register(self.store, "baseline", version, "a" * 64, "market-2",
-                        digest(policy or {"v": version}), status)
+                        digest(policy if policy is not None else self.derived_config(version)),
+                        status)
 
     def add_shadow_evidence(self, version, net_pnls, simulation_version=None):
         """Shadow results that a score can be computed from."""
@@ -68,6 +84,16 @@ class Base(unittest.TestCase):
                             "simulation_version": simulation_version or EVIDENCE_MODEL_VERSION,
                             "net_pnl": pnl}, immutable=True)
 
+    def derived_config(self, version):
+        """The config `strategist.py stage` derives for a version.
+
+        A staged candidate is a FULL config whose `strategy_version` is the challenger's, and
+        its digest IS the identity the review and the score are bound to. A fixture that
+        registered a placeholder hash would hide every check that compares the two - which is
+        exactly the comparison that makes the last hop verifiable.
+        """
+        return dict(self.config, strategy_version=version)
+
     def stage(self, version, candidate_id=None, policy_hash=None):
         """Register a staged candidate the way `strategist.py stage` really does.
 
@@ -77,22 +103,29 @@ class Base(unittest.TestCase):
         "not registered".
         """
         candidate = candidate_id or (version + "-cid").ljust(32, "0")
-        derived = dict(self.config, strategy_version=version)
+        derived = self.derived_config(version)
         path = pathlib.Path(self.root) / "state" / "analytics" / "candidates" / (candidate + "-config.json")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(derived), encoding="utf-8")
         self.store.put("candidate_stage", candidate,
                        {"candidate_id": candidate, "version": version,
                         "config_path": str(path),
-                        "policy_hash": policy_hash or "h" * 64,
+                        "policy_hash": policy_hash or digest(derived),
                         "at": "2026-09-16T00:00:00+00:00"})
         return candidate
 
     def review(self, candidate_id, verdict, policy_hash=None):
-        """Record a second-model verdict, as `strategist.py review --verdict` does."""
+        """Record a second-model verdict, as `strategist.py review --verdict` does.
+
+        The hash comes from the STAGED record, exactly as production does: the verdict is
+        bound to the revision that was staged, so it cannot be replayed against a different
+        one.
+        """
+        staged = self.store.get("candidate_stage", candidate_id) or {}
         self.store.put("strategy_review", candidate_id,
                        {"candidate_id": candidate_id, "verdict": verdict,
-                        "policy_hash": policy_hash or "h" * 64, "reviewer": "other-model",
+                        "policy_hash": policy_hash or staged.get("policy_hash"),
+                        "reviewer": "other-model",
                         "at": "2026-09-16T00:00:00+00:00"})
         return candidate_id
 
@@ -314,6 +347,94 @@ class ExclusivityTests(Base):
         autopromote.apply(self.store, decision)
         active = [row["version"] for row in list_strategies(self.store) if row["status"] == "active"]
         self.assertEqual(active, ["baseline-2"])
+
+
+class LastHopTests(Base):
+    """Promotion must CHANGE THE RUNNING POLICY, not just relabel a version.
+
+    Measured 2026-09-18 with a probe on this exact path: `apply()` called `adopt()` zero
+    times, the live config was byte-identical after `promote_active`, and the decision still
+    reported `applied: true`. Worse, the next `supervisor.tick` re-registers the version the
+    FILE names (`register` keeps `active` exclusive) and retires the one just promoted, so
+    the promotion was undone within a minute. Every test here would have passed before the
+    fix if it only looked at statuses - so they look at the FILE.
+    """
+
+    def promote_active(self, version="baseline-2", incumbent="baseline-1"):
+        self.live_at(incumbent)
+        self.add_version(incumbent, "active")
+        self.add_version(version, "canary")
+        self.add_shadow_evidence(version, [10, 10, 10, 10])
+        self.approve(version)
+        decision = autopromote.decide(self.store, self.config, {"auto_promote_enabled": True})
+        self.assertEqual(decision["action"], "promote_active")
+        return autopromote.apply(self.store, decision, config=self.config)
+
+    def test_promotion_writes_the_staged_policy_to_the_live_config(self):
+        result = self.promote_active()
+        self.assertTrue(result["applied"])
+        live = json.loads(self.live.read_text(encoding="utf-8"))
+        # The file must name the promoted version, or the next supervisor tick re-registers
+        # the old one and the promotion is silently undone.
+        self.assertEqual(live["strategy_version"], "baseline-2")
+        self.assertEqual(digest(live), digest(self.derived_config("baseline-2")),
+                         "the file must be the STAGED policy, byte for byte")
+
+    def test_the_adopted_policy_is_what_the_registry_now_agrees_with(self):
+        """Otherwise `supervisor.register_active_strategy` halts on identity drift."""
+        result = self.promote_active()
+        live = json.loads(self.live.read_text(encoding="utf-8"))
+        from strategy_registry import strategy_identity, strategy_key
+        registered = self.store.get("strategy", strategy_key("baseline", "baseline-2"))
+        self.assertEqual(registered["policy_hash"], digest(live),
+                         "the version the file names must hash to the policy it carries")
+        # And the promoted version is the one the file carries, so an unattended promotion
+        # cannot leave the system running a policy no evidence covered.
+        current = self.store.get("strategy", strategy_key("baseline", result["adopted"]))
+        self.assertIsNotNone(current)
+
+    def test_a_promotion_without_a_staged_config_is_refused(self):
+        """Better to refuse than to activate a policy whose evidence nobody can point to."""
+        self.add_version("baseline-1", "active")
+        self.add_version("baseline-2", "canary")
+        self.add_shadow_evidence("baseline-2", [10, 10, 10, 10])
+        self.review("c" * 32, "pass", policy_hash="h" * 64)     # review without a stage
+        decision = autopromote.decide(self.store, self.config, {"auto_promote_enabled": True})
+        if decision["action"] == "promote_active":
+            with self.assertRaisesRegex(ValueError, "no staged candidate config"):
+                autopromote.apply(self.store, decision, config=self.config)
+
+    def test_a_stage_whose_file_no_longer_matches_its_hash_is_refused(self):
+        """An edited staged file is not the revision the reviewer passed."""
+        self.add_version("baseline-1", "active")
+        self.add_version("baseline-2", "canary")
+        self.add_shadow_evidence("baseline-2", [10, 10, 10, 10])
+        candidate = self.approve("baseline-2")
+        staged = self.store.get("candidate_stage", candidate)
+        edited = dict(self.derived_config("baseline-2"), tp1_r_mult=9.0)
+        pathlib.Path(staged["config_path"]).write_text(json.dumps(edited), encoding="utf-8")
+        decision = autopromote.decide(self.store, self.config, {"auto_promote_enabled": True})
+        self.assertEqual(decision["action"], "promote_active")
+        with self.assertRaisesRegex(ValueError, "no staged candidate config"):
+            autopromote.apply(self.store, decision, config=self.config)
+
+
+class BackupTests(Base):
+    """A write must leave something real to return to."""
+
+    def test_the_superseded_config_is_stashed_before_it_is_replaced(self):
+        self.live_at("baseline-1")
+        self.add_version("baseline-1", "active")
+        self.add_version("baseline-2", "canary")
+        self.add_shadow_evidence("baseline-2", [10, 10, 10, 10])
+        self.approve("baseline-2")
+        decision = autopromote.decide(self.store, self.config, {"auto_promote_enabled": True})
+        autopromote.apply(self.store, decision, config=self.config)
+        # Keyed by the version the superseded config CARRIED, which is what a rollback of
+        # the next promotion looks up.
+        self.assertIsNotNone(adopt.rollback_config(self.store, "baseline-1"),
+                             "rollback needs the superseded policy, not just its version name")
+
 
 
 class RollbackTests(Base):

@@ -33,13 +33,28 @@ def _config_path(store):
     return Path(store.root) / "state" / "config.json"
 
 
-def next_version(config):
-    """`baseline-N` -> `baseline-(N+1)`, the only naming the registry expects."""
+def next_version(config, taken=()):
+    """`baseline-N` -> the next `baseline-M` that is not already registered.
+
+    Occupancy matters because `adopt` writes the config file BEFORE it registers the version,
+    and a registered version's identity is immutable. On a collision `register` raises with
+    the live file already naming the colliding version, so the next `supervisor.tick`
+    re-registers that name, finds a mismatched identity and halts the pipeline. Measured
+    2026-09-17: exactly that sequence took the system down for 7.5 hours. The Strategist
+    stages `baseline-N+1` ahead of any promotion, so this collision is the normal case, not
+    an edge case.
+    """
     current = config.get("strategy_version") or "baseline-1"
     prefix, _, suffix = current.rpartition("-")
     if not prefix or not suffix.isdigit():
         raise ValueError("cannot derive the next version from " + current)
-    return "%s-%d" % (prefix, int(suffix) + 1)
+    number = int(suffix)
+    taken = set(taken)
+    while True:
+        number += 1
+        candidate = "%s-%d" % (prefix, number)
+        if candidate not in taken:
+            return candidate
 
 
 def tunable_keys(config, config_path=None):
@@ -49,7 +64,7 @@ def tunable_keys(config, config_path=None):
     return TUNABLE, FORBIDDEN
 
 
-def build_config(config, changes):
+def build_config(config, changes, taken=()):
     """Apply `changes` to a copy of `config`, refusing anything outside the whitelist."""
     TUNABLE, FORBIDDEN = tunable_keys(config)
     unknown = [key for key in changes if key not in TUNABLE]
@@ -64,13 +79,19 @@ def build_config(config, changes):
     for field in identity_fields:
         if candidate.get(field) != config.get(field):
             raise ValueError("adopt may not change " + field)
-    candidate["strategy_version"] = next_version(config)
+    candidate["strategy_version"] = next_version(config, taken)
     return validate_config(candidate)
+
+
+def registered_versions(store, strategy_id):
+    """Every version already claimed in the registry, so a bump cannot collide with one."""
+    return {row.get("version") for row in store.all("strategy")
+            if row.get("strategy_id") == strategy_id}
 
 
 def adopt(store, config, changes, operator="auto-committee", reason="", activate=True):
     """Write an approved policy into the live config and register it as the new version."""
-    candidate = build_config(config, changes)
+    candidate = build_config(config, changes, registered_versions(store, config["strategy_id"]))
     path = _config_path(store)
     previous = {"version": config["strategy_version"], "policy_hash": digest(config),
                 "config": config, "at": utcnow(), "reason": reason}
@@ -90,6 +111,78 @@ def adopt(store, config, changes, operator="auto-committee", reason="", activate
                                      "changes": changes})
     return {"adopted": candidate["strategy_version"], "from": config["strategy_version"],
             "changes": changes, "policy_hash": digest(candidate)}
+
+
+def validate_staged(store, config, candidate):
+    """Everything that can refuse a staged adoption, checked before anything is written.
+
+    Split from the write on purpose. `autopromote.apply` must promote BEFORE the file
+    changes: an adopted file whose promotion failed would make the live policy the promoted
+    one anyway, because the supervisor re-registers whatever version the file names - a
+    fail-OPEN path through the very gate that exists to stop it. So the order is
+    validate -> promote -> write, and every predictable refusal has to happen here, or a
+    refusal would leave the registry claiming a version the file does not run.
+    """
+    candidate = dict(candidate)
+    validate_config(candidate)
+    if candidate.get("strategy_id") != config.get("strategy_id"):
+        raise ValueError("staged candidate belongs to a different strategy")
+    if candidate.get("mode") != config.get("mode"):
+        raise ValueError("adopt_staged may not change mode")
+    version = candidate["strategy_version"]
+    registered = store.get("strategy", strategy_key(candidate["strategy_id"], version))
+    if not registered:
+        raise ValueError("cannot adopt an unregistered version: " + str(version))
+    if registered.get("policy_hash") != digest(candidate):
+        raise ValueError("staged config does not match the registered policy for " + str(version))
+    path = _config_path(store)
+    if not path.exists():
+        raise ValueError("cannot adopt a staged config: no live config to supersede")
+    return candidate, path
+
+
+def adopt_staged(store, config, candidate, operator="auto-committee", reason=""):
+    """Write a staged candidate's policy as the live one, verbatim.
+
+    This is the hop the registry chain cannot make: `register -> score -> promote` is pure
+    bookkeeping, and the running system reads its policy from `state/config.json`. Without
+    this, promoting a challenger changes a label and nothing else, and the next
+    `supervisor.tick` re-registers the version the FILE names and retires the one just
+    promoted, so the promotion is silently undone.
+
+    The candidate config is written VERBATIM rather than re-derived from its `changes`:
+
+    * the reviewer reviewed it and `replay` scored it, so writing anything else would make
+      the score report describe a system that does not run;
+    * re-applying `changes` onto the CURRENT config would silently produce a third policy
+      if the live config drifted since staging - reintroducing live changes under a version
+      whose evidence never included them.
+
+    Status is NOT touched: that is `promote`'s job, and a second writer here could downgrade
+    a version it just activated. This function verifies the registry already agrees with the
+    file it is about to write, and refuses otherwise.
+    """
+    candidate, path = validate_staged(store, config, candidate)
+    version = candidate["strategy_version"]
+    previous = {"version": config["strategy_version"], "policy_hash": digest(config),
+                "config": config, "at": utcnow(), "reason": reason}
+    store.put("config_history", config["strategy_version"], previous)
+    save_json(path.with_suffix(".json.bak-%s" % utcnow().replace(":", "")[:17]), config)
+    save_json(path, candidate)
+    store.event("strategy_adopted", {"version": version, "from": config["strategy_version"],
+                                     "operator": operator, "reason": reason,
+                                     "source": "staged_candidate",
+                                     "policy_hash": digest(candidate)})
+    return {"adopted": version, "from": config["strategy_version"],
+            "policy_hash": digest(candidate),
+            "changes": {key: candidate[key] for key in _tunable_keys()
+                        if key in candidate and candidate.get(key) != config.get(key)}}
+
+
+def _tunable_keys():
+    """The advisor's whitelist, imported lazily so this module stays import-light."""
+    import strategist
+    return tuple(strategist.TUNABLE)
 
 
 def rollback_config(store, version):

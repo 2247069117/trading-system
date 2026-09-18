@@ -70,7 +70,11 @@ class EvidenceVersionTests(unittest.TestCase):
         # 6 supersedes 5: `_simulation_result` reported a PRICE MOVE, so `score()` summed
         # quantities that differ by ~1900x between ETH and XRP and called the ratio a
         # profit factor. Evidence is now in R. Model 5's evidence is not comparable.
-        self.assertEqual(EVIDENCE_MODEL_VERSION, "execution-model-6")
+        # 7 supersedes 6: the rig now applies the regime gate, so a candidate that bars a
+        # template (`disabled_conditions`) produces its OWN evidence. Model 6 scored the
+        # trades the gate would refuse, so such a candidate scored exactly like the
+        # incumbent - an unverifiable change, like model 4's hardcoded geometry.
+        self.assertEqual(EVIDENCE_MODEL_VERSION, "execution-model-7")
 
     def test_the_registry_filters_evidence_by_model_version(self):
         # `_strategy_evidence` keeps only records whose simulation_version matches, and

@@ -420,6 +420,16 @@ def validate_config(config):
                     "R:R %.4f at the friction-floor stop %.4f, below rr_min_%s=%.4f; the gate "
                     "would refuse every proposal and the system would stop trading"
                     % (tp_r_mults(config)[0], worst, floor_pct, grade, float(minimum)))
+    # Which entry template may be traded in which regime. Optional in the file: a deployment
+    # that has not adopted it keeps reading `state/regime.json` (see `regime.policy`). When
+    # present it must satisfy the gate's own rule, checked by the gate's own validator via a
+    # deferred import (this module cannot import `regime` at load time - `regime` imports
+    # `common`). Validating here rather than only in `replay` matters because it fails at
+    # ingest/stage time, where a bad candidate is cheap to reject, instead of at evidence
+    # generation, where it looks like a stall.
+    if "disabled_conditions" in config:
+        from regime import validate_conditions
+        validate_conditions(config["disabled_conditions"], "invalid config: disabled_conditions")
     if config["mode"] == "live" and os.environ.get("TRADING_ENABLE_LIVE") != "YES":
         raise ValueError("live mode also requires TRADING_ENABLE_LIVE=YES")
     return config

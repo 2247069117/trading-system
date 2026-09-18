@@ -37,8 +37,12 @@ EVIDENCE_READ_KEYS = {"close_at_hours", "reduce_at_hours", "emergency_move_pct",
 GEOMETRY_KEYS = {"stop_atr_mult", "tp1_r_mult", "tp2_r_mult"}
 # 经 `risk_gate.rr_threshold` 进入证据模型（replay 里没有它们的字面量）。
 VIA_RR_THRESHOLD = {"rr_min_strong", "rr_min_medium", "rr_min_weak"}
+# 经 `regime.policy` 进入证据模型：回放按候选自己的禁用名单剔除候选（`_gate_at`），
+# 所以这个键真的会改变证据。它不是以 `config["..."]` 字面量出现，而是在
+# `regime_policy(config)` 里被读到。
+VIA_REGIME_POLICY = {"disabled_conditions"}
 
-REACHABLE = EVIDENCE_READ_KEYS | GEOMETRY_KEYS | VIA_RR_THRESHOLD
+REACHABLE = EVIDENCE_READ_KEYS | GEOMETRY_KEYS | VIA_RR_THRESHOLD | VIA_REGIME_POLICY
 
 # 声明为可调、但证据模型【结构性无法】判断的旋钮，附一句理由。它们不改变单笔的
 # R 倍数结果：运维节奏（poll/ttl/scan/cooldown）、执行层守卫（IOC 限价带、价差门、

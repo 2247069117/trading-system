@@ -10,6 +10,7 @@ import ratchet
 from common import (ROOT, Store, canonical, derived_levels, digest, load_config,
                     save_json, stop_atr_mult, timestamp, tp_r_mults, utcnow)
 from market import signal
+from regime import history as regime_history, policy as regime_policy, view_at as regime_view_at
 from risk_gate import estimated_trade_cost, rr_threshold
 from schema import calculate_rr
 from strategy_registry import EVIDENCE_MODEL_VERSION, strategy_identity, strategy_key
@@ -307,6 +308,33 @@ def _simulate(candidate, future, config=None):
     return _simulation_result(candidate, state, config, len(future))
 
 
+def _gate_at(regime_records, moment, disabled):
+    """`(skip, barred)` for one snapshot: the gate's own view plus the candidate's bar.
+
+    `skip` is True for a snapshot predating the deployment's first sealed regime record.
+    Such a snapshot has no knowable gate state (`gate_view` reports `missing`), and scoring
+    it would put trades whose gate outcome cannot be determined into the evidence that
+    decides a promotion. Measured: 623 of 4621 stored snapshots predate 2026-09-09T13:30,
+    the first record.
+
+    A deployment with NO regime records at all is ungated rather than skipped: the gate is
+    then not part of this deployment's behaviour, so there is nothing to model, and skipping
+    would silently mint ZERO evidence for every candidate - the "healthy but never promotes"
+    failure shape this loop keeps producing.
+
+    A stale/disabled reading yields an empty bar, because `gate_view` degrades it to neutral
+    and the live gate therefore refuses nothing.
+    """
+    if not regime_records:
+        return False, []
+    view = regime_view_at(regime_records, moment)
+    if view["state"] == "missing":
+        return True, []
+    if view["state"] != "assessed":
+        return False, []
+    return False, list(disabled.get(view.get("label")) or [])
+
+
 def replay(store, strategy_id="baseline", strategy_version="challenger-1",
            feature_version="market-2", horizon=None, config=None):
     if config is None:
@@ -325,14 +353,45 @@ def replay(store, strategy_id="baseline", strategy_version="challenger-1",
     by_symbol = defaultdict(list)
     for item in snapshots:
         by_symbol[item["symbol"]].append(item)
+    # Apply the regime gate the way the live `risk_gate` does, because a rig that scores
+    # trades the gate would refuse reports an edge nobody can harvest. Two things follow:
+    #
+    #   * a candidate that disables a template (`disabled_conditions`) must produce
+    #     DIFFERENT evidence from the incumbent, or the change is unverifiable - the same
+    #     failure as model 4's hardcoded geometry, where lowering `rr_min` left all 2053
+    #     records byte-identical;
+    #   * the gate's own `gate_view` decides which templates are barred, so freshness, TTL
+    #     and the neutral fallback are the gate's rules rather than a second implementation
+    #     of them (a re-implemented labeler already produced one wrong measurement here).
+    #
+    # Snapshots predating the first sealed regime record have no knowable gate state. They
+    # are SKIPPED rather than scored as ungated: `gate_view` returns neutral there, but that
+    # neutral is an artifact of the record not existing yet, not a reading the gate took.
+    # Scoring them would mix trades whose gate outcome is unknowable into evidence that
+    # decides a promotion. Measured: 623 of 4621 snapshots predate the first regime record
+    # (2026-09-09T13:30); every later snapshot has a fresh label (stale = 0).
+    regime_records = regime_history(store)
+    # The CANDIDATE's policy names the bar; the gate's own view decides whether the reading
+    # was fresh enough to apply it. Reading the bar from the incumbent's policy instead
+    # would make a proposal to disable a template produce byte-identical evidence - the
+    # unverifiable-change failure this whole path exists to remove.
+    disabled = (regime_policy(config).get("disabled_conditions") or {})
+    gated_out = skipped_ungated = 0
     results = []
     for symbol, items in by_symbol.items():
         for index, current in enumerate(items):
             future = items[index + 1:index + 1 + horizon]
             if not future:
                 continue
+            skip, barred = _gate_at(regime_records, timestamp(current["created_at"]), disabled)
+            if skip:
+                skipped_ungated += 1
+                continue
             for direction in ("long", "short"):
                 for condition in "ABC":
+                    if condition in barred:
+                        gated_out += 1
+                        continue
                     candidate = _candidate(current, direction, condition, strategy_id,
                                            strategy_version, feature_version, strategy_hash,
                                            config)
@@ -348,7 +407,10 @@ def replay(store, strategy_id="baseline", strategy_version="challenger-1",
                             "strategy_hash": strategy_hash,
                             "simulation_version": EVIDENCE_MODEL_VERSION,
                             "feature_version": feature_version,
-                            "snapshots": len(snapshots), "shadow_results": len(results)})
+                            "snapshots": len(snapshots), "shadow_results": len(results),
+                            "gated_out": gated_out,
+                            "snapshots_without_regime_label": skipped_ungated,
+                            "disabled_conditions": disabled})
     return results
 
 

@@ -22,6 +22,7 @@ from analytics import summarize
 from common import (ROOT, Store, canonical, digest, load_config, read_json, save_json,
                     utcnow, validate_config)
 from replay import policy_horizon, replay as run_replay
+from regime import policy as regime_policy
 from schema import validate
 from strategy_registry import list_strategies, register, score
 from supervisor import active_prompt_hash, archive_inbox
@@ -86,6 +87,17 @@ TUNABLE = {
     "challenger_max_drawdown_ratio": ("number", 0.05, 1.0),
     "canary_max_open_positions": ("int", 1, 3),
     "allow_weak_signals": ("bool", None, None),
+    # Which entry template may be traded in which regime. This is STRATEGY, not a market
+    # reading: it says what the system is willing to trade at all. It lived only in
+    # `state/regime.json`, outside `policy_hash`, which made the single most consequential
+    # choice in the book (template B is the main loss source: n=1486, mean -0.4739R,
+    # PF 0.256 against template C's PF 3.718) impossible for an advisor to propose AND
+    # impossible to verify: two candidates differing only here would share a strategy hash,
+    # so their evidence would pool. It is now a policy key, inside `policy_hash`, and
+    # `replay` applies it, so a proposal to bar a template produces its own evidence.
+    # The shape is `{"<regime label>": ["A"|"B"|"C", ...]}` and all three labels must be
+    # present, so a proposal can never clear a regime by omission.
+    "disabled_conditions": ("conditions", None, None),
 }
 FORBIDDEN = ("max_risk_pct", "max_leverage", "max_margin_pct", "max_notional_pct",
              "daily_drawdown_pct", "version", "mode", "strategy_id", "strategy_version",
@@ -97,7 +109,11 @@ CHANGE = {
     "required": ["field", "to", "rationale", "expected_effect"],
     "properties": {
         "field": {"enum": sorted(TUNABLE)},
-        "to": {"type": ["number", "boolean"]},
+        # A scalar for every numeric/boolean knob; an object only for
+        # `disabled_conditions`, whose value is a map of regime label -> condition list.
+        # The precise shape is enforced by `regime.validate_conditions` in `_typed`, which
+        # is the same code the live gate runs.
+        "to": {"type": ["number", "boolean", "object"]},
         "rationale": {"type": "string", "minLength": 1, "maxLength": 1000},
         "expected_effect": {"type": "string", "minLength": 1, "maxLength": 1000},
     },
@@ -165,6 +181,13 @@ def context(store, config, now=None):
             "thresholds": {key: config[key] for key in sorted(TUNABLE) if key in config},
             "ceilings": {key: config[key] for key in FORBIDDEN if key in config},
             "symbols": config["symbols"],
+            # The effective template bar, per regime. Shown because the Strategist's own
+            # evidence now says WHICH template loses money (`analytics.template_groups`:
+            # template B is the main loss source) and this is the one lever that can act on
+            # that - so it has to be able to see the current setting to propose another one.
+            # Read through the gate's own loader, so what it sees is what the gate enforces
+            # (including the `state/regime.json` fallback).
+            "disabled_conditions": regime_policy(config).get("disabled_conditions"),
             "analytics": analytics,
             "regime": store.get("regime", "latest"),
             "strategies": list_strategies(store),
@@ -194,6 +217,12 @@ def _typed(field, value):
     if field not in TUNABLE:
         raise ValueError("field is not tunable: " + str(field))
     kind, low, high = TUNABLE[field]
+    if kind == "conditions":
+        # The gate's own validator. `regime` imports `common`, so this must be a deferred
+        # import in the other direction; the point is that a proposed bar is checked by
+        # exactly the code that enforces it, not by a second copy that can drift.
+        from regime import validate_conditions
+        return validate_conditions(value, field)
     if kind == "bool":
         if not isinstance(value, bool):
             raise ValueError("change " + field + " must be a boolean")

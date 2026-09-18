@@ -8,8 +8,17 @@ Your first action must be `python scripts/strategist.py context`. Use only that 
 
 - `strategy`: the current strategy id / version / feature version / policy hash.
 - `thresholds`: the current tunable values. `ceilings`: the risk ceilings you may never change.
-- `tunable`: for every tunable field, its kind (`int` / `number` / `bool`) and allowed range.
-- `analytics`: the advisory performance report, including `estimated_trades` and `fill_backed_trades`.
+- `tunable`: for every tunable field, its kind (`int` / `number` / `bool` / `conditions`) and allowed range.
+- `disabled_conditions`: the entry templates the regime gate currently refuses, per market
+  regime. This is a policy key, so you may propose a different setting as one `changes` item.
+  Its value is an object of `{"<regime label>": ["A"|"B"|"C", ...]}` and **all three labels
+  (`trending`, `choppy`, `high_volatility`) must be present**, so a proposal can never clear a
+  regime by leaving it out. Barring a template means the system will not take that template's
+  trades at all when that regime is in force, and `replay` applies your proposal, so a
+  candidate that bars a template is scored on its OWN trades rather than the incumbent's.
+  This is the lever for "template X loses money": `analytics.template_groups` tells you which.
+- `analytics`: the advisory performance report. Its `template_groups` section reports
+  performance per entry template (A/B/C) - use it to find which template is losing.
 - `regime`: the latest deterministic market regime record.
 - `strategies`: registered versions and their status.
 - `recent_trades`: the last sealed trade results.

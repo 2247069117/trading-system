@@ -19,6 +19,9 @@ from market import atr_series, candles_sorted
 
 SCHEMA_VERSION = 1
 LABELS = ("trending", "choppy", "high_volatility")
+# The entry templates. Canonical here (the gate lives here) and imported by the strategist
+# so a proposal and the enforcement read one list, not two.
+CONDITIONS = ("A", "B", "C")
 # Higher severity wins when reference symbols disagree: the defensive label is used.
 SEVERITY = {"trending": 0, "choppy": 1, "high_volatility": 2}
 DEFAULT_POLICY = {
@@ -43,6 +46,34 @@ def _fraction(policy, key):
     return float(value)
 
 
+def validate_conditions(value, label="disabled_conditions"):
+    """One implementation of the per-label rule, shared by the policy loader and the
+    candidate validator.
+
+    `strategist._typed` reaches this for a model-proposed list and `_validate` reaches it
+    for the merged policy, so the bar an advisor must clear is literally the same code as
+    the bar the gate enforces. A second copy is how a measurement here once disagreed with
+    the gate it was measuring.
+
+    Every label must be present. A partial object would CLEAR the bars it omits, so a
+    proposal could lift a restriction by saying nothing about it - the opposite of the
+    fail-closed direction, and invisible in the audit trail.
+    """
+    if not isinstance(value, dict):
+        raise ValueError(label + " must be an object of regime label -> condition list")
+    missing = [name for name in LABELS if name not in value]
+    if missing:
+        raise ValueError("%s must state every regime label; missing %s"
+                         % (label, "/".join(missing)))
+    for name in LABELS:
+        conditions = value.get(name, [])
+        if not isinstance(conditions, list) or any(c not in CONDITIONS for c in conditions):
+            raise ValueError(label + "." + name + " must be a subset of " + "/".join(CONDITIONS))
+        if len(set(conditions)) != len(conditions):
+            raise ValueError(label + "." + name + " repeats a condition")
+    return value
+
+
 def _validate(policy):
     if not isinstance(policy.get("enabled"), bool):
         raise ValueError("regime.enabled must be a boolean")
@@ -64,9 +95,9 @@ def _validate(policy):
         value = multipliers.get(label)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < float(value) <= 1:
             raise ValueError("regime.risk_multiplier." + label + " must be in (0,1]")
-        conditions = disabled.get(label, [])
-        if not isinstance(conditions, list) or any(c not in ("A", "B", "C") for c in conditions):
-            raise ValueError("regime.disabled_conditions." + label + " must be a subset of A/B/C")
+    # Same call the candidate validator makes: one implementation, so a proposal can never
+    # be accepted against a looser rule than the gate applies.
+    validate_conditions(disabled, "regime.disabled_conditions")
     return policy
 
 
@@ -91,7 +122,55 @@ def policy(config=None, root=ROOT):
     override = (config or {}).get("regime")
     if isinstance(override, dict):
         value.update(override)
+    # `disabled_conditions` is STRATEGY, not a market reading: it says which entry templates
+    # the system is willing to trade at all. It therefore also lives in the strategy policy
+    # (`state/config.json`), and when present there it WINS - that copy is inside
+    # `policy_hash`, which is what makes a change to it proposable, reviewable and bindable.
+    # `state/regime.json` remains the fallback so an existing deployment keeps working.
+    from_config = (config or {}).get("disabled_conditions")
+    if isinstance(from_config, dict):
+        value["disabled_conditions"] = {k: list(v) for k, v in from_config.items()}
     return _validate(value)
+
+
+def history(store):
+    """Sealed regime records in order, as (assessed_epoch, record) pairs.
+
+    The replay rig cannot re-derive a historical label from a stored snapshot: `classify`
+    needs 336 hourly ATRs for its percentile and a snapshot carries 168 candles, so the
+    percentile would be computed over half the window the gate actually used. The sealed
+    event stream is the only record of what the gate saw, so the rig reads it rather than
+    inventing a second opinion.
+
+    Records that failed to assess are kept: `gate_view` reads them as a non-`assessed`
+    state, which is exactly how the live gate treats them (neutral), and dropping them
+    here would silently pretend the gate had an opinion it did not have.
+    """
+    values = []
+    for event in store.events("regime"):
+        payload = event.get("payload") or {}
+        try:
+            values.append((timestamp(payload["created_at"]), payload))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return sorted(values, key=lambda item: item[0])
+
+
+def view_at(values, moment):
+    """The gate's own view of the regime in force at `moment`.
+
+    Delegates to `gate_view` so freshness, TTL and the neutral fallback are the gate's
+    rules rather than a second implementation of them (a re-implemented labeler already
+    produced one wrong measurement here). The record in force is the most recent one
+    assessed at or before `moment`.
+    """
+    record = None
+    for stamp, item in values:
+        if stamp <= moment:
+            record = item
+        else:
+            break
+    return gate_view(record, now=moment)
 
 
 def classify(candles, funding, current_policy, now=None):
