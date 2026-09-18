@@ -47,7 +47,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from common import Store, digest, derived_levels, load_config          # noqa: E402
+from common import Store, digest, load_config                          # noqa: E402
 from market import signal                                              # noqa: E402
 from regime import SEVERITY, classify, policy as regime_policy         # noqa: E402
 from replay import _candidate, _simulate, policy_horizon               # noqa: E402
@@ -197,14 +197,11 @@ def main():
                     if not cand:
                         continue
                     result = _simulate(cand, future, config)
-                    # Normalise to R: the rig sizes from the risk budget, so per-R means net
-                    # PnL divided by (stop distance x quantity).
-                    risk = derived_levels(cand["entry"], current["features"]["atr"],
-                                          direction, config)["risk"]
-                    qty = sum(leg["quantity"] for leg in (result.get("exit_legs") or []))
-                    if not qty or not risk:
-                        continue
-                    value = result["net_pnl"] / (risk * qty)
+                    # `net_pnl` is ALREADY in R (see `replay._simulation_result`, model 6):
+                    # the rig divides by the risk distance, the same normalisation live
+                    # applies via its fixed risk budget. Dividing by (risk * quantity) here
+                    # as well would normalise twice and silently understate every figure.
+                    value = result["net_pnl"]
                     targets = [mixed[(label, condition)]]
                     if contained:
                         targets.append(pure[(label, condition)])

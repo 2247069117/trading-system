@@ -154,6 +154,10 @@ def _ratchet_stop(candidate, state, config):
 
 def _new_simulation(candidate):
     opened_at = timestamp(candidate["created_at"])
+    # `remaining` is a FRACTION of one position, not a coin count: 1.0 means "the whole
+    # position", and the partial exits below take half of it. The size is deliberately not
+    # a coin count - see `_simulation_result` for why reporting a per-symbol coin count
+    # made the gate's cross-symbol statistics meaningless.
     return {"remaining": 1.0, "tp1_done": False, "time_reduced": False,
             "exits": [], "samples": [], "opened_at": opened_at,
             "last_observation_at": opened_at, "last_candle_close_at": opened_at,
@@ -257,14 +261,36 @@ def _advance_simulation(candidate, state, point, config=None):
 
 
 def _simulation_result(candidate, state, config=None, horizon_points=0):
+    """One simulated trade's outcome, expressed in R.
+
+    The unit is load-bearing because `strategy_registry.score()` aggregates these records
+    ACROSS symbols into one profit factor, one net PnL and one drawdown ratio. The raw
+    arithmetic here returns a PRICE MOVE (a fraction of a position times a price change),
+    so with one unit of ETH against one unit of XRP the two notionals differ by ~1900x and
+    the aggregate mostly answers "did the most expensive symbol do well". Measured on
+    baseline-13's 634 records: ETH supplied 94.9% of gross profit and XRP 0.1%, from the
+    same nominal position size, and the gate's four statistics were read off that sum.
+
+    Live sizes from a fixed RISK budget (`risk_gate.size_order` divides the budget by the
+    per-coin stop distance), so the rig divides by the R distance instead: every trade is
+    reported as a multiple of what it risked. R is comparable across symbols and is the
+    unit the rest of the policy already reasons in (`rr_min`, `tp1_r_mult`, `max_friction_r`).
+    Costs scale with the position, so dividing them by the same distance keeps
+    `net = gross - costs` exact; at a friction-floor stop they come to ~0.10R, which is
+    exactly `max_friction_r`.
+    """
     config = _simulation_config(config)
     entry = float(candidate["entry"])
+    risk = abs(entry - float(candidate["stop"]))
+    if not math.isfinite(risk) or risk <= 0:
+        raise ValueError("candidate has no risk distance to normalise the result by")
     sign = 1 if candidate["direction"] == "long" else -1
     gross = sum(sign * (leg["price"] - entry) * leg["quantity"] for leg in state["exits"])
     exit_notional = sum(leg["price"] * leg["quantity"] for leg in state["exits"])
     costs = estimated_trade_cost(entry, exit_notional, config)
     last = state["exits"][-1]
-    return {"net_pnl": gross - costs, "gross_pnl": gross, "costs": costs,
+    return {"net_pnl": (gross - costs) / risk, "gross_pnl": gross / risk,
+            "costs": costs / risk, "risk_distance": risk, "unit": "R",
             "exit_reason": last["reason"], "exit_price": last["price"],
             "exit_legs": list(state["exits"]), "horizon_points": horizon_points}
 

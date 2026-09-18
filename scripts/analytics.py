@@ -48,14 +48,25 @@ def summarize(store):
                                "strategy_hash": row["strategy_hash"], "basis": row})
     shadow_groups = defaultdict(list)
     for result in shadow_results:
-        shadow_groups[(result.get("symbol"), result.get("direction"), result.get("strategy_hash"))].append(result)
+        # Group by the evidence model and the unit as well as the symbol: an R-denominated
+        # record and a pre-model-6 PRICE-MOVE record are not addable, and summing them
+        # would recreate the very defect this reporting path was fixed for.
+        shadow_groups[(result.get("symbol"), result.get("direction"), result.get("strategy_hash"),
+                       result.get("simulation_version"), result.get("unit"))].append(result)
     shadow_rows = []
-    for (symbol, direction, strategy_hash), items in sorted(shadow_groups.items()):
+    for (symbol, direction, strategy_hash, model, unit), items in sorted(
+            shadow_groups.items(), key=lambda pair: tuple(str(v) for v in pair[0])):
         pnls = [float(item.get("net_pnl") or 0) for item in items]
         wins = [value for value in pnls if value > 0]
+        # Replay outcomes are in R (a multiple of what each trade risked); live results are
+        # in USDT. They are grouped separately and never summed together. Records written
+        # before model 6 carry no unit and hold price moves, which is stated explicitly
+        # rather than being silently treated as R.
         shadow_rows.append({"symbol": symbol, "direction": direction, "strategy_hash": strategy_hash,
                             "trades": len(items), "wins": len(wins), "win_rate": len(wins)/len(items),
                             "net_pnl": sum(pnls), "avg_net_pnl": sum(pnls)/len(items),
+                            "simulation_version": model,
+                            "unit": unit or "price-move (pre-model-6)",
                             "sample_status": "insufficient" if len(items) < 30 else "shadow_ready"})
     estimated_total = sum(1 for result in results if result.get("estimated"))
     return {"schema_version": 2, "generated_at": utcnow(), "trades": len(results), "groups": rows,

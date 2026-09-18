@@ -67,7 +67,10 @@ class EvidenceVersionTests(unittest.TestCase):
         # from policy. Model 4's evidence was poisoned for a second reason besides the
         # window - `_candidate` hardcoded the geometry, so no candidate that moved
         # `rr_min_*` could produce different evidence. See strategy_registry.py.
-        self.assertEqual(EVIDENCE_MODEL_VERSION, "execution-model-5")
+        # 6 supersedes 5: `_simulation_result` reported a PRICE MOVE, so `score()` summed
+        # quantities that differ by ~1900x between ETH and XRP and called the ratio a
+        # profit factor. Evidence is now in R. Model 5's evidence is not comparable.
+        self.assertEqual(EVIDENCE_MODEL_VERSION, "execution-model-6")
 
     def test_the_registry_filters_evidence_by_model_version(self):
         # `_strategy_evidence` keeps only records whose simulation_version matches, and

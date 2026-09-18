@@ -9,13 +9,22 @@ from pathlib import Path
 from common import ROOT, Store, canonical, digest, load_config, save_json, utcnow
 
 STATUSES = {"shadow", "canary", "active", "retired"}
-EVIDENCE_MODEL_VERSION = "execution-model-5"  # 5: replay reads exit geometry + entry standard from policy
+EVIDENCE_MODEL_VERSION = "execution-model-6"  # 6: replay results are reported in R, not price moves
 # 4: replay window follows policy holding period.
 # 5: the rig stopped being blind to the knobs it scores. `_candidate` used to hardcode
 #    risk=1.5*ATR / tp1=2.5R / tp2=3.5R and ignored `rr_min_*` entirely, so lowering
 #    `rr_min_medium` 2.5 -> 1.5 left all 2053 shadow results byte-identical and every
 #    candidate scored exactly like the incumbent. Under model 4 no candidate could ever
 #    clear the gate; the version bump is what retires that poisoned evidence.
+# 6: `_simulation_result` returned a PRICE MOVE (a fraction of a position times a price
+#    change), and `score()` aggregates those across symbols into one profit factor, one
+#    net PnL and one drawdown ratio. Because the rig's position was one unit of the
+#    symbol, ETH (2600 U/unit) and XRP (1.36 U/unit) differed by ~1900x in notional, so
+#    the aggregate mostly measured which symbol was expensive: on baseline-13's 634
+#    records ETH supplied 94.9% of gross profit and XRP 0.1%. Live trades a fixed RISK
+#    budget instead, so the rig now divides by the R distance and reports R - the unit
+#    `rr_min`, `tp1_r_mult` and `max_friction_r` already use. The bump retires the
+#    price-move evidence; a candidate scored on it was scored on the wrong quantity.
 # The immutable identity of a strategy version. registered_at is metadata only.
 IDENTITY_FIELDS = ("schema_version", "strategy_id", "version", "prompt_hash",
                    "feature_version", "policy_hash")
@@ -108,6 +117,18 @@ def list_strategies(store):
 
 
 def _stats(items):
+    """Aggregate replay outcomes. The unit is R (see `replay._simulation_result`).
+
+    `net_pnl` is a multiple of what each trade risked, not a currency amount: live sizes
+    from a fixed risk budget, so R is the only unit comparable across symbols and the only
+    one whose sum means anything. A record carrying a different unit is rejected rather
+    than silently added, because mixing them is exactly the defect that made ETH dominate
+    the gate (94.9% of gross profit on one nominal position size).
+    """
+    for item in items:
+        unit = item.get("unit")
+        if unit is not None and unit != "R":
+            raise ValueError("replay evidence is not in R: unit=%r" % unit)
     pnls = [float(item.get("net_pnl") or 0) for item in items]
     wins = [p for p in pnls if p > 0]
     losses = [abs(p) for p in pnls if p < 0]
