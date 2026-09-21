@@ -50,7 +50,12 @@ from strategy_registry import strategy_identity, strategy_key          # noqa: E
 
 CACHE = ROOT / "runtime" / "candle_cache"
 HOUR = 3600
-WAKE_LABELS = ("trending", "high_volatility")     # what `proposer_monitor` wakes for
+WAKE_LABELS = ("trending", "high_volatility")     # the historical label gate (superseded)
+
+# `proposer_monitor` stopped gating on labels on 2026-09-21: it now wakes when the live
+# policy still allows a candidate (see cron/proposer_monitor.py). This script keeps the
+# LABEL filter so the number it produces keeps answering its original question — "what
+# did gating on the regime label cost?" — but do not read it as today's gate.
 
 
 def epoch(value):
@@ -139,7 +144,7 @@ def main():
     print("  scan_top_n=%d  cooldown=%ss  stop_out_cooldown=%ss  horizon=%d 点(%.1fh)"
           % (top_n, config.get("cooldown_seconds"), config.get("stop_out_cooldown_seconds"),
              horizon, horizon * 15 / 60))
-    print("  唤醒标签: %s%s" % (list(WAKE_LABELS),
+    print("  唤醒标签（历史口径；2026-09-21 起 monitor 改为按政策候选唤醒）: %s%s" % (list(WAKE_LABELS),
                                "  [已禁用——测 regime 门的机会成本]" if args.no_regime_filter else ""))
     print("  cooldown: %s" % ("已禁用" if args.no_cooldowns else "生效"))
     print()

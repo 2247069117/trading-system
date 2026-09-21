@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Is the choppy silence justified? Measured with the GATE'S OWN labeler.
 
-`proposer_monitor.py` silences the Proposer whenever the market-level label is `choppy`,
-citing a measurement. A first attempt at that measurement re-implemented the labelling rule
+`proposer_monitor.py` used to silence the Proposer whenever the market-level label was
+`choppy`, citing a measurement. **That gate was replaced on 2026-09-21** (it now wakes on
+"the live policy still allows a candidate"; see `cron/proposer_monitor.py`), so the numbers
+this script produces now describe the *label rule's* cost, not today's gate. A first attempt
+at that measurement re-implemented the labelling rule
 inside this script and got three things wrong. This rewrite removes the copy rather than
 improving it:
 
