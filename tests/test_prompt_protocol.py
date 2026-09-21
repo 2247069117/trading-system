@@ -123,6 +123,21 @@ class PromptProtocolTests(unittest.TestCase):
         self.assertIn("exact `proposal_hash` and `review_id` returned by this review", prompt)
         self.assertIn("write no verdict", prompt)
 
+    def test_verifier_spends_one_turn_then_writes_the_verdict(self):
+        # The review window is wall clock and one model turn eats most of it. The
+        # 2026-09-15 wording ("Cap the checking at two turns") budgeted two checking
+        # turns plus the verdict write, so gate-ok signals kept being reaped as
+        # `review_timeout` with the verdict arriving a turn late (2026-09-21:
+        # proposal 40b9e45a wrote at +200s against a 180s window and was
+        # quarantined as "no live review"). The budget must read as one recompute
+        # turn followed immediately by the write, and the recompute must be
+        # declared the very next action so no turn is spent re-reading sources.
+        prompt = (self.scripts / "verifier_prompt.md").read_text(encoding="utf-8")
+        self.assertIn("one single `terminal` call plus the verdict write", prompt)
+        self.assertIn("very next action after `review` returns", prompt)
+        self.assertIn("write the verdict immediately from `gate.calculated_rr`", prompt)
+        self.assertNotIn("two turns", prompt)
+
     def test_verifier_lists_reason_code_contract(self):
         prompt = (self.scripts / "verifier_prompt.md").read_text(encoding="utf-8")
         for code in (
