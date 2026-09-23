@@ -85,12 +85,21 @@ cp cron/*.py cron/*.sh "$HERMES_HOME/scripts/"     # $HERMES_HOME defaults to /o
 
 These scripts are deliberately stdlib-only where they run under the scheduler's system Python.
 They all resolve the checkout through `TRADING_SYSTEM_ROOT`, so nothing is tied to one host
-layout. Two of them ship self-tests — run them after any edit:
+layout. Run every self-test after any edit — each one pins a wake-policy invariant that a
+careless change would otherwise break silently:
 
 ```bash
 python3 "$HERMES_HOME/scripts/lessons_monitor_selftest.py"
 python3 "$HERMES_HOME/scripts/grid_monitor_selftest.py"
+python3 "$HERMES_HOME/scripts/proposer_monitor_selftest.py"
+python3 "$HERMES_HOME/scripts/verifier_monitor_selftest.py"
+python3 "$HERMES_HOME/scripts/autopromote_monitor_selftest.py"
 ```
+
+`verifier_monitor_selftest.py` in particular pins the *sticky-on-empty* token: the monitor
+must re-emit its last non-empty output when the pending list empties, because the framework
+wakes the agent on any byte change. Falling back to `""` there means every reviewed proposal
+triggers one extra agent run that has nothing to review.
 
 ## 2. Cron jobs to create
 

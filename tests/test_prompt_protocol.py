@@ -123,19 +123,26 @@ class PromptProtocolTests(unittest.TestCase):
         self.assertIn("exact `proposal_hash` and `review_id` returned by this review", prompt)
         self.assertIn("write no verdict", prompt)
 
-    def test_verifier_spends_one_turn_then_writes_the_verdict(self):
-        # The review window is wall clock and one model turn eats most of it. The
-        # 2026-09-15 wording ("Cap the checking at two turns") budgeted two checking
-        # turns plus the verdict write, so gate-ok signals kept being reaped as
-        # `review_timeout` with the verdict arriving a turn late (2026-09-21:
-        # proposal 40b9e45a wrote at +200s against a 180s window and was
-        # quarantined as "no live review"). The budget must read as one recompute
-        # turn followed immediately by the write, and the recompute must be
-        # declared the very next action so no turn is spent re-reading sources.
+    def test_verifier_writes_the_verdict_before_it_recomputes_anything(self):
+        # The review window is wall clock and one model turn eats most of it. Past
+        # fixes kept moving budget around without fixing the order: the 2026-09-15
+        # wording ("Cap the checking at two turns") let the verdict arrive a turn
+        # late (2026-09-21: proposal 40b9e45a wrote at +200s against a 180s window
+        # and was quarantined as "no live review"), and the 2026-09-21 fix that made
+        # the recompute the very next action still failed on 2026-09-23: proposal
+        # 5fadb552 was reaped as `review_timeout` (12th instance) after a single
+        # 587.6s model turn was spent deliberating instead of writing. So the order
+        # is write-first: the file must be on disk before any recompute, and the
+        # recompute is capped at one call AFTER it.
         prompt = (self.scripts / "verifier_prompt.md").read_text(encoding="utf-8")
-        self.assertIn("one single `terminal` call plus the verdict write", prompt)
+        write_first = prompt.index("Write the verdict first, before any other work.")
         self.assertIn("very next action after `review` returns", prompt)
         self.assertIn("write the verdict immediately from `gate.calculated_rr`", prompt)
+        self.assertIn("A run that ends with no verdict file on disk for a live review "
+                      "is a FAILED run", prompt)
+        recompute = prompt.index("one single `terminal` call recomputing R:R")
+        self.assertLess(write_first, recompute)
+        self.assertIn("overwrite that same file (same review_id)", prompt)
         self.assertNotIn("two turns", prompt)
 
     def test_verifier_lists_reason_code_contract(self):
